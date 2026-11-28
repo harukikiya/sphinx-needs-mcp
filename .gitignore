@@ -1,0 +1,19 @@
+# Python / uv
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
+
+# テスト用の sphinx プロジェクトをビルドしたときの出力
+tests/fixtures/*/_build/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Claude Code の個人設定（共有しない）
+.claude/settings.local.json
