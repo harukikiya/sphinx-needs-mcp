@@ -1,0 +1,41 @@
+"""実際にコマンドとしてサーバーを起動し、stdio（標準入出力）でつないで確かめるテストです。
+
+test_server.py はメモリの中でつなぎますが、こちらは Claude Code と同じように、
+別のプロセスとしてサーバーを起動します。次のような失敗は、このテストでしか見つかりません。
+
+- コマンドの入口（``python -m sphinx_needs_mcp``）が壊れている
+- 起動時に標準出力へ何か書いてしまい、MCP のやり取りが壊れる
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+from mcp import StdioServerParameters
+from mcp.client import Client
+
+from .conftest import NEEDS_JSON_FILES, SAMPLE_UBPROJECT
+
+pytestmark = pytest.mark.anyio
+
+
+async def test_server_works_over_stdio() -> None:
+    # 版ごとの違いは他のテストで確かめているので、ここでは最新の版の fixture だけを使います。
+    needs_json: Path = NEEDS_JSON_FILES[-1]
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=[
+            "-m", "sphinx_needs_mcp",
+            "--needs-json", str(needs_json),
+            "--ubproject", str(SAMPLE_UBPROJECT),
+        ],
+    )
+    async with Client(params) as client:
+        tools = await client.list_tools()
+        result = await client.call_tool("describe_project", {})
+
+    assert "describe_project" in {tool.name for tool in tools.tools}
+    assert not result.is_error
+    assert result.structured_content is not None
+    assert result.structured_content["project"] == "サンプル温度ノード"

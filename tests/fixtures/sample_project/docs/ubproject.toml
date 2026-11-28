@@ -1,0 +1,65 @@
+# テスト用プロジェクトの need の定義です。
+# rp2040-temp-monitor の ubproject.toml と同じ形にそろえてあります。
+# （実際のプロジェクトで使われる書き方を、そのままテストできるようにするためです）
+
+[project]
+name = "サンプル温度ノード"
+
+# -- need の型 -------------------------------------------------------------------
+
+[[needs.types]]
+directive = "sysreq"
+title = "システム要件"
+prefix = "SYS_"
+
+[[needs.types]]
+directive = "swreq"
+title = "ソフトウェア要件"
+prefix = "SWR_"
+
+[[needs.types]]
+directive = "swverif"
+title = "ソフトウェア検証ケース"
+prefix = "SWV_"
+
+# -- フィールド -------------------------------------------------------------------
+
+[needs.fields.status]
+description = "要件のステータス"
+schema = { type = "string", enum = ["draft", "approved", "obsolete"] }
+nullable = false
+
+[needs.fields.layer]
+description = "要求が属するレイヤ"
+schema = { type = "string", enum = ["application", "service", "driver", "hal"] }
+nullable = true
+
+[needs.fields.tbd_items]
+description = "未確定項目（構造的 TBD）"
+schema = { type = "string" }
+nullable = true
+
+[needs.fields.open_params]
+description = "値だけが未確定の項目（解決時期を書く）"
+schema = { type = "string" }
+nullable = true
+
+[needs.fields.method]
+description = "検証手段（IADT）"
+schema = { type = "string", enum = ["inspection", "analysis", "demonstration", "test"] }
+nullable = true
+
+[needs.fields.environment]
+description = "検証を実施する環境"
+schema = { type = "string", enum = ["host", "target", "ci", "review"] }
+nullable = true
+
+# -- リンク（トレースの関係） -------------------------------------------------------
+
+[needs.links.refines]
+outgoing = "refines"
+incoming = "refined by"
+
+[needs.links.verifies]
+outgoing = "verifies"
+incoming = "verified by"
