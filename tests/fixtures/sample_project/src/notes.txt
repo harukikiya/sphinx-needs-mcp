@@ -1,0 +1,2 @@
+このファイルは拡張子が .txt なので、読みません（設定ファイルの [code] の extensions に入っていないため）。
+@satisfies SWR_002

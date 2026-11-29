@@ -8,7 +8,8 @@
 規則 1 つは「選び方（select）」と「条件（require）」の組です。
 
 1. select に合う need を選びます（例：型が swreq で、ステータスが approved のもの）
-2. 選んだ need が 1 件ずつ require を満たすかを見ます（例：verifies で参照されているか）
+2. 選んだ need が 1 件ずつ require を満たすかを見ます（例：verifies で参照されているか、
+   コードの ``@satisfies`` から参照されているか）
 3. 満たしていない need を、理由を添えて違反として返します
 
 ビルド（needs_warnings）との違い
@@ -25,7 +26,10 @@ from collections import Counter
 from typing import Any
 
 from sphinx_needs_mcp import query
+from sphinx_needs_mcp.code import CodeIndex, scan_code
 from sphinx_needs_mcp.config import (
+    CodeRequirement,
+    ConfigError,
     FieldRequirement,
     LinkRequirement,
     McpConfig,
@@ -53,6 +57,7 @@ def check_rules(
     config: McpConfig,
     rule_id: str | None = None,
     limit: int = DEFAULT_VIOLATION_LIMIT,
+    code: CodeIndex | None = None,
 ) -> dict[str, Any]:
     """設定ファイルの規則を調べ、規則ごとの結果を返します。
 
@@ -61,6 +66,8 @@ def check_rules(
         config: 読み込んだ設定ファイルです。
         rule_id: 指定すると、その規則だけを調べます。
         limit: 規則ごとに返す違反の件数の上限です（1〜500）。件数そのものは別に返します。
+        code: コードのタグの索引です。省略すると、コードの条件を使う規則があるときだけ、
+            [code] の設定に従ってここでコードを読みます。
 
     Returns:
         ``config``（設定ファイルのパス）、``summary``（全体の件数）、
@@ -71,14 +78,21 @@ def check_rules(
     Raises:
         UnknownNameError: rule_id が設定にないとき、または規則に書いた型・リンク・
             フィールドの名前がプロジェクトにないとき。
+        ConfigError: コードの条件を使う規則があるのに、[code] の設定がないとき。
     """
     rules: list[Rule] = list(config.rules)
     if rule_id is not None:
         name: str = require_name("規則", rule_id, [rule.id for rule in rules], place="設定ファイル")
         rules = [rule for rule in rules if rule.id == name]
 
+    # コードを読むのは、コードの条件を使う規則を調べるときだけにします（読む手間を省くため）。
+    if code is None and any(isinstance(rule.require, CodeRequirement) for rule in rules):
+        if config.code is None:
+            raise ConfigError("コードの条件を使う規則がありますが、設定ファイルに [code] がありません。")
+        code = scan_code(config.code)
+
     capped: int = max(1, min(MAX_VIOLATION_LIMIT, limit))
-    results: list[dict[str, Any]] = [_evaluate(store, rule, capped) for rule in rules]
+    results: list[dict[str, Any]] = [_evaluate(store, rule, capped, code) for rule in rules]
     failed: int = sum(1 for result in results if not result["passed"])
 
     return {
@@ -93,7 +107,7 @@ def check_rules(
     }
 
 
-def _evaluate(store: NeedsStore, rule: Rule, limit: int) -> dict[str, Any]:
+def _evaluate(store: NeedsStore, rule: Rule, limit: int, code: CodeIndex | None) -> dict[str, Any]:
     """規則 1 つを調べます。"""
     # 名前の誤りを先に見つけます。誤ったままだと「対象 0 件で合格」のように、
     # 間違いに気づけない結果になってしまうからです。
@@ -106,7 +120,7 @@ def _evaluate(store: NeedsStore, rule: Rule, limit: int) -> dict[str, Any]:
     ]
     violations: list[dict[str, Any]] = []
     for need in selected:
-        reason: str | None = _violation(store, need, rule.require)
+        reason: str | None = _violation(store, need, rule.require, code)
         if reason is not None:
             violations.append({**query.summarize(need), "reason": reason})
 
@@ -148,8 +162,9 @@ def _check_names(store: NeedsStore, rule: Rule) -> None:
         require_name(f"{prefix}リンク", requirement.link, schema.links)
         for type_name in requirement.linked_types:
             require_name(f"{prefix} need の型", type_name, schema.types)
-    else:
+    elif isinstance(requirement, FieldRequirement):
         require_name(f"{prefix}フィールド", requirement.field, [*schema.fields, "tags"])
+    # コードの条件のタグの名前は、設定ファイルを読むときに [code] の tags と照らし合わせ済みです。
 
 
 def _is_selected(need: dict[str, Any], select: Selector) -> bool:
@@ -169,10 +184,19 @@ def _is_selected(need: dict[str, Any], select: Selector) -> bool:
     return True
 
 
-def _violation(store: NeedsStore, need: dict[str, Any], requirement: Requirement) -> str | None:
+def _violation(
+    store: NeedsStore,
+    need: dict[str, Any],
+    requirement: Requirement,
+    code: CodeIndex | None,
+) -> str | None:
     """need が条件を満たしていなければ、その理由を返します。満たしていれば ``None`` です。"""
     if isinstance(requirement, FieldRequirement):
         return _field_violation(need, requirement)
+    if isinstance(requirement, CodeRequirement):
+        if code is None:  # check_rules が先に読んでいるので、ふつうはここには来ません
+            raise ConfigError("コードの条件を調べるには、コードのタグの索引が必要です。")
+        return _code_violation(need, requirement, code)
     return _link_violation(store, need, requirement)
 
 
@@ -208,6 +232,20 @@ def _link_violation(store: NeedsStore, need: dict[str, Any], requirement: LinkRe
         state = "のリンクがありません" if count == 0 else f"のリンクが {count} 件だけです"
     # 例：「swverif からの verifies で参照されていません（1 件以上必要です）」
     return f"{what} {state}（{requirement.min_count} 件以上必要です）"
+
+
+def _code_violation(need: dict[str, Any], requirement: CodeRequirement, code: CodeIndex) -> str | None:
+    """コードのタグから、決めた数以上参照されているかを確かめます。
+
+    数えるのは「タグの数（コードの場所の数）」です。同じ ID を、関数の宣言（.h）と
+    定義（.c）の両方に書いていれば 2 と数えます。
+    """
+    count: int = len(code.locations(str(need["id"])).get(requirement.tag, []))
+    if count >= requirement.min_count:
+        return None
+    state = "参照されていません" if count == 0 else f"参照されているのが {count} か所だけです"
+    # 例：「コードの @satisfies で参照されていません（1 か所以上必要です）」
+    return f"コードの @{requirement.tag} で{state}（{requirement.min_count} か所以上必要です）"
 
 
 def _field_violation(need: dict[str, Any], requirement: FieldRequirement) -> str | None:

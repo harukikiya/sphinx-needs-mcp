@@ -20,10 +20,19 @@ from .conftest import SAMPLE_CONFIG, SAMPLE_DOCS, SAMPLE_UBPROJECT
 # このファイルのテストは、すべて非同期（async）で動かします。
 pytestmark = pytest.mark.anyio
 
-TOOL_NAMES = {"describe_project", "get_need", "search_needs", "trace", "status_report", "check_rules"}
+TOOL_NAMES = {
+    "describe_project",
+    "get_need",
+    "search_needs",
+    "trace",
+    "impact",
+    "status_report",
+    "check_rules",
+    "needs_in_code",
+}
 
 
-async def test_six_read_only_tools_are_listed(needs_json: Path) -> None:
+async def test_eight_read_only_tools_are_listed(needs_json: Path) -> None:
     async with Client(build_server(needs_json)) as client:
         result = await client.list_tools()
     assert {tool.name for tool in result.tools} == TOOL_NAMES
@@ -111,7 +120,7 @@ async def test_check_rules_returns_violations(needs_json: Path) -> None:
         result = await client.call_tool("check_rules", {})
     assert not result.is_error
     assert result.structured_content is not None
-    assert result.structured_content["summary"]["failed"] == 2
+    assert result.structured_content["summary"]["failed"] == 3
 
 
 async def test_check_rules_can_check_one_rule(needs_json: Path) -> None:
@@ -170,6 +179,75 @@ async def test_describe_project_lists_rules(needs_json: Path) -> None:
         result = await client.call_tool("describe_project", {})
     assert result.structured_content is not None
     assert result.structured_content["rules"][0]["id"] == "swreq-is-verified"
+    # コードのタグを読む設定があることも見せます（needs_in_code を使えると気づけるように）。
+    assert result.structured_content["code"] == {
+        "paths": ["src", "unittest"], "tags": ["satisfies", "verifies"],
+    }
+
+
+# -----------------------------------------------------------------------------
+# 影響範囲とコードからの逆引き
+# -----------------------------------------------------------------------------
+
+async def test_get_need_includes_code_locations(needs_json: Path) -> None:
+    async with Client(server_with_config(needs_json)) as client:
+        result = await client.call_tool("get_need", {"need_id": "SWR_003"})
+    assert result.structured_content is not None
+    assert result.structured_content["code"] == {"satisfies": ["src/can_frame.c:13"]}
+
+
+async def test_impact_returns_needs_and_code_files(needs_json: Path) -> None:
+    async with Client(server_with_config(needs_json)) as client:
+        result = await client.call_tool("impact", {"need_ids": ["SYS_002"]})
+    assert not result.is_error
+    assert result.structured_content is not None
+    assert [item["id"] for item in result.structured_content["impacted"]] == ["SWR_003", "SWR_004", "SWV_002"]
+    assert [item["path"] for item in result.structured_content["code_files"]] == [
+        "src/can_frame.c", "src/old_protocol.c",
+    ]
+
+
+async def test_impact_without_config_has_no_code_files(needs_json: Path) -> None:
+    async with Client(server_with_config(needs_json, config_path=None)) as client:
+        result = await client.call_tool("impact", {"need_ids": ["SYS_002"]})
+    assert result.structured_content is not None
+    assert "code_files" not in result.structured_content
+
+
+async def test_impact_needs_at_least_one_id(needs_json: Path) -> None:
+    async with Client(build_server(needs_json)) as client:
+        result = await client.call_tool("impact", {"need_ids": []})
+    assert result.is_error
+
+
+async def test_needs_in_code_overview_and_one_file(needs_json: Path) -> None:
+    async with Client(server_with_config(needs_json)) as client:
+        overview = await client.call_tool("needs_in_code", {})
+        one_file = await client.call_tool("needs_in_code", {"path": "src/temp_sensor.h"})
+    assert overview.structured_content is not None
+    assert overview.structured_content["tags"] == 8
+    assert len(overview.structured_content["problems"]) == 3
+    assert one_file.structured_content is not None
+    assert one_file.structured_content["tags"][0]["needs"][0]["id"] == "SWR_001"
+
+
+async def test_needs_in_code_unknown_path_reaches_the_model_as_a_message(needs_json: Path) -> None:
+    async with Client(server_with_config(needs_json)) as client:
+        result = await client.call_tool("needs_in_code", {"path": "src/temp_sensr.c"})
+    assert result.is_error
+    assert "近い候補: src/temp_sensor.c" in result.content[0].text
+
+
+async def test_needs_in_code_without_code_settings_explains_what_to_do(
+    tmp_path: Path, needs_json: Path,
+) -> None:
+    no_code = tmp_path / "sphinx-needs-mcp.toml"
+    no_code.write_text('[watch]\nfields = ["tbd_items"]\n', encoding="utf-8")
+    for config_path in (None, no_code):
+        async with Client(server_with_config(needs_json, config_path=config_path)) as client:
+            result = await client.call_tool("needs_in_code", {})
+        assert result.is_error
+        assert "[code]" in result.content[0].text
 
 
 # -----------------------------------------------------------------------------

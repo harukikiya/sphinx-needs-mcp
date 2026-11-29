@@ -14,20 +14,24 @@ from pathlib import Path
 
 import pytest
 
+from sphinx_needs_mcp.code import CodeIndex, scan_code
 from sphinx_needs_mcp.config import McpConfig, load_config
 from sphinx_needs_mcp.store import NeedsStore, load_store
 
 #: fixture を置いているフォルダです。
 FIXTURE_DIR: Path = Path(__file__).parent / "fixtures"
 
+#: サンプルプロジェクトのフォルダです（原稿の docs、コードの src と unittest、設定ファイルがあります）。
+SAMPLE_PROJECT: Path = FIXTURE_DIR / "sample_project"
+
 #: サンプルプロジェクトの原稿のフォルダです（ubproject.toml もここにあります）。
-SAMPLE_DOCS: Path = FIXTURE_DIR / "sample_project" / "docs"
+SAMPLE_DOCS: Path = SAMPLE_PROJECT / "docs"
 
 #: サンプルプロジェクトの ubproject.toml です。
 SAMPLE_UBPROJECT: Path = SAMPLE_DOCS / "ubproject.toml"
 
-#: サンプルプロジェクトの設定ファイル（網羅の規則と注目するもの）です。
-SAMPLE_CONFIG: Path = FIXTURE_DIR / "sample_project" / "sphinx-needs-mcp.toml"
+#: サンプルプロジェクトの設定ファイル（網羅の規則・注目するもの・コードのタグ）です。
+SAMPLE_CONFIG: Path = SAMPLE_PROJECT / "sphinx-needs-mcp.toml"
 
 #: 版ごとの needs.json です（scripts/make_fixtures.py が作ります）。
 NEEDS_JSON_FILES: list[Path] = sorted(FIXTURE_DIR.glob("needs-sphinx-needs-*.json"))
@@ -60,6 +64,13 @@ def bare_store(needs_json: Path) -> NeedsStore:
 def config() -> McpConfig:
     """サンプルプロジェクトの設定ファイルを読み込んだものです。"""
     return load_config(SAMPLE_CONFIG)
+
+
+@pytest.fixture
+def code_index(config: McpConfig) -> CodeIndex:
+    """サンプルプロジェクトのコード（src と unittest）から集めた、タグの索引です。"""
+    assert config.code is not None
+    return scan_code(config.code)
 
 
 @pytest.fixture

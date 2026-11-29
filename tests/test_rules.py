@@ -1,9 +1,10 @@
 """rules.py のテストです。網羅の規則の結果と、[watch] のまとめ方を確かめます。
 
-サンプルプロジェクトでは、わざと次の 2 つが規則を守れていません。
+サンプルプロジェクトでは、わざと次の 3 つが規則を守れていません。
 
 - SWR_002：承認済みなのに、どの検証ケースからも参照されていない
 - SYS_003：どのソフトウェア要件にも詳細化されていない
+- SWR_002：承認済みなのに、コードの @satisfies から参照されていない（実装されていない）
 """
 from __future__ import annotations
 
@@ -14,9 +15,12 @@ from typing import Any
 import pytest
 
 from sphinx_needs_mcp import rules
-from sphinx_needs_mcp.config import McpConfig, load_config
+from sphinx_needs_mcp.code import CodeIndex
+from sphinx_needs_mcp.config import ConfigError, McpConfig, load_config
 from sphinx_needs_mcp.schema import LinkType, NeedType, ProjectSchema, UnknownNameError
 from sphinx_needs_mcp.store import NeedsStore
+
+from .conftest import SAMPLE_PROJECT
 
 
 def make_config(tmp_path: Path, text: str) -> McpConfig:
@@ -39,9 +43,9 @@ def violation_ids(result: dict[str, Any]) -> list[str]:
 # サンプルの設定ファイル
 # -----------------------------------------------------------------------------
 
-def test_sample_rules_find_the_two_gaps(store: NeedsStore, config: McpConfig) -> None:
+def test_sample_rules_find_the_gaps(store: NeedsStore, config: McpConfig) -> None:
     report = rules.check_rules(store, config)
-    assert report["summary"] == {"rules": 5, "passed": 3, "failed": 2, "violations": 2}
+    assert report["summary"] == {"rules": 6, "passed": 3, "failed": 3, "violations": 3}
 
     verified = result_of(report, "swreq-is-verified")
     assert verified["checked"] == 3  # obsolete の SWR_004 は対象から外れます
@@ -52,6 +56,14 @@ def test_sample_rules_find_the_two_gaps(store: NeedsStore, config: McpConfig) ->
 
     refined = result_of(report, "sysreq-is-refined")
     assert violation_ids(refined) == ["SYS_003"]
+
+    # コードの条件：承認済みの SWR_001 と SWR_002 のうち、コードにタグがあるのは SWR_001 だけです。
+    implemented = result_of(report, "approved-swreq-is-implemented")
+    assert implemented["checked"] == 2
+    assert violation_ids(implemented) == ["SWR_002"]
+    assert implemented["violations"][0]["reason"] == (
+        "コードの @satisfies で参照されていません（1 か所以上必要です）"
+    )
 
 
 def test_rules_reproduce_the_reference_report(store: NeedsStore, config: McpConfig) -> None:
@@ -204,6 +216,59 @@ def test_links_to_missing_needs_are_not_counted(tmp_path: Path) -> None:
     )
     config = make_config(tmp_path, '[[rules]]\nid = "parent"\nrequire = { outgoing = "refines" }\n')
     assert violation_ids(rules.check_rules(store, config)["rules"][0]) == ["A"]
+
+
+# -----------------------------------------------------------------------------
+# コードの条件
+# -----------------------------------------------------------------------------
+
+def code_rule_config(tmp_path: Path, require: str) -> McpConfig:
+    """サンプルのコードを読む [code] と、コードの条件の規則を 1 つ持つ設定を作ります。"""
+    # 設定ファイルを一時フォルダに置くので、サンプルのコードのフォルダは絶対パスで書きます。
+    src: str = (SAMPLE_PROJECT / "src").as_posix()
+    unittest: str = (SAMPLE_PROJECT / "unittest").as_posix()
+    return make_config(tmp_path, (
+        f'[[rules]]\nid = "code"\nselect = {{ type = "swreq", status = "approved" }}\nrequire = {require}\n'
+        f'[code]\npaths = ["{src}", "{unittest}"]\ntags = ["satisfies", "verifies"]\n'
+    ))
+
+
+def test_minimum_count_of_code_tags(store: NeedsStore, tmp_path: Path) -> None:
+    """SWR_001 の @satisfies は 3 か所（can_frame.c・temp_sensor.c・temp_sensor.h）です。"""
+    enough = rules.check_rules(store, code_rule_config(tmp_path, '{ code = "satisfies", min = 3 }'))
+    assert violation_ids(enough["rules"][0]) == ["SWR_002"]
+
+    (tmp_path / "more").mkdir()
+    too_many = rules.check_rules(
+        store, code_rule_config(tmp_path / "more", '{ code = "satisfies", min = 4 }'),
+    )
+    result = too_many["rules"][0]
+    assert violation_ids(result) == ["SWR_001", "SWR_002"]
+    assert result["violations"][0]["reason"] == (
+        "コードの @satisfies で参照されているのが 3 か所だけです（4 か所以上必要です）"
+    )
+
+
+def test_code_tags_are_counted_per_tag_name(store: NeedsStore, tmp_path: Path) -> None:
+    """@verifies（テストのコード）は、@satisfies とは別に数えます。"""
+    report = rules.check_rules(store, code_rule_config(tmp_path, '{ code = "verifies" }'))
+    assert violation_ids(report["rules"][0]) == ["SWR_002"]
+    assert report["rules"][0]["violations"][0]["reason"].startswith("コードの @verifies で")
+
+
+def test_given_code_index_is_used(store: NeedsStore, config: McpConfig) -> None:
+    """索引を渡せば、コードを読み直さずにそれを使います（タグがない索引なら、どれも違反です）。"""
+    assert config.code is not None
+    empty = CodeIndex(config=config.code)
+    report = rules.check_rules(store, config, rule_id="approved-swreq-is-implemented", code=empty)
+    assert violation_ids(report["rules"][0]) == ["SWR_001", "SWR_002"]
+
+
+def test_code_rule_needs_code_settings(store: NeedsStore, config: McpConfig) -> None:
+    """設定ファイルを読まずに組み立てた設定で [code] がなければ、分かりやすいエラーにします。"""
+    without_code = McpConfig(path=config.path, rules=config.rules)
+    with pytest.raises(ConfigError, match=r"\[code\] がありません"):
+        rules.check_rules(store, without_code)
 
 
 # -----------------------------------------------------------------------------

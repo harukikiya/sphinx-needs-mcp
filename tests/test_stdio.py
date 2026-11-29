@@ -36,6 +36,7 @@ async def test_server_works_over_stdio() -> None:
         tools = await client.list_tools()
         result = await client.call_tool("describe_project", {})
         checked = await client.call_tool("check_rules", {})
+        impacted = await client.call_tool("impact", {"need_ids": ["SYS_001"]})
 
     assert "describe_project" in {tool.name for tool in tools.tools}
     assert not result.is_error
@@ -44,4 +45,9 @@ async def test_server_works_over_stdio() -> None:
     # 設定ファイルも、コマンドの引数（--config）から読めていることを確かめます。
     assert not checked.is_error
     assert checked.structured_content is not None
-    assert checked.structured_content["summary"]["failed"] == 2
+    assert checked.structured_content["summary"]["failed"] == 3
+    # コードのタグの読み取りも、別のプロセスで動かしたときに同じ結果になることを確かめます。
+    assert not impacted.is_error
+    assert impacted.structured_content is not None
+    assert impacted.structured_content["total"] == 4
+    assert {"path": "src/temp_sensor.c", "needs": ["SWR_001"]} in impacted.structured_content["code_files"]
