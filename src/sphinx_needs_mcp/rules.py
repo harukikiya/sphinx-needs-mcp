@@ -1,0 +1,290 @@
+"""網羅の規則を調べるモジュールです。
+
+設定ファイル（sphinx-needs-mcp.toml）に書いた規則を 1 つずつ need に当てはめ、
+守れていない need と、その理由を返します。
+
+規則の調べ方
+------------
+規則 1 つは「選び方（select）」と「条件（require）」の組です。
+
+1. select に合う need を選びます（例：型が swreq で、ステータスが approved のもの）
+2. 選んだ need が 1 件ずつ require を満たすかを見ます（例：verifies で参照されているか）
+3. 満たしていない need を、理由を添えて違反として返します
+
+ビルド（needs_warnings）との違い
+--------------------------------
+合否を決めるのは、これまでどおり Sphinx のビルドです。この規則は、
+「どの need が、なぜ守れていないか」を AI が細かく調べるためのものです。
+ビルドより前の段階（draft のうち）に、手当てが必要なものを先に見つける使い方もできます。
+
+このモジュールも MCP には依存していないので、テストや CI のスクリプトから直接呼べます。
+"""
+from __future__ import annotations
+
+from collections import Counter
+from typing import Any
+
+from sphinx_needs_mcp import query
+from sphinx_needs_mcp.config import (
+    FieldRequirement,
+    LinkRequirement,
+    McpConfig,
+    Requirement,
+    Rule,
+    Selector,
+)
+from sphinx_needs_mcp.schema import require_name
+from sphinx_needs_mcp.store import NeedsStore
+
+#: 規則ごとに返す違反の件数の、既定値と最大値です。
+DEFAULT_VIOLATION_LIMIT: int = 50
+MAX_VIOLATION_LIMIT: int = 500
+
+#: 理由の文に入れるフィールドの値の長さの上限です（長い本文で結果がふくらまないように）。
+VALUE_PREVIEW: int = 80
+
+
+# -----------------------------------------------------------------------------
+# 規則を調べる
+# -----------------------------------------------------------------------------
+
+def check_rules(
+    store: NeedsStore,
+    config: McpConfig,
+    rule_id: str | None = None,
+    limit: int = DEFAULT_VIOLATION_LIMIT,
+) -> dict[str, Any]:
+    """設定ファイルの規則を調べ、規則ごとの結果を返します。
+
+    Args:
+        store: 読み込んだ needs.json です。
+        config: 読み込んだ設定ファイルです。
+        rule_id: 指定すると、その規則だけを調べます。
+        limit: 規則ごとに返す違反の件数の上限です（1〜500）。件数そのものは別に返します。
+
+    Returns:
+        ``config``（設定ファイルのパス）、``summary``（全体の件数）、
+        ``rules``（規則ごとの結果）を含む辞書です。規則ごとの結果には、
+        ``checked``（調べた need の数）、``passed``（守れているか）、
+        ``violation_count``（違反の数）、``violations``（違反した need と理由）が入ります。
+
+    Raises:
+        UnknownNameError: rule_id が設定にないとき、または規則に書いた型・リンク・
+            フィールドの名前がプロジェクトにないとき。
+    """
+    rules: list[Rule] = list(config.rules)
+    if rule_id is not None:
+        name: str = require_name("規則", rule_id, [rule.id for rule in rules], place="設定ファイル")
+        rules = [rule for rule in rules if rule.id == name]
+
+    capped: int = max(1, min(MAX_VIOLATION_LIMIT, limit))
+    results: list[dict[str, Any]] = [_evaluate(store, rule, capped) for rule in rules]
+    failed: int = sum(1 for result in results if not result["passed"])
+
+    return {
+        "config": config.path.as_posix(),
+        "summary": {
+            "rules": len(results),
+            "passed": len(results) - failed,
+            "failed": failed,
+            "violations": sum(result["violation_count"] for result in results),
+        },
+        "rules": results,
+    }
+
+
+def _evaluate(store: NeedsStore, rule: Rule, limit: int) -> dict[str, Any]:
+    """規則 1 つを調べます。"""
+    # 名前の誤りを先に見つけます。誤ったままだと「対象 0 件で合格」のように、
+    # 間違いに気づけない結果になってしまうからです。
+    _check_names(store, rule)
+
+    selected: list[dict[str, Any]] = [
+        store.needs[need_id]
+        for need_id in sorted(store.needs)
+        if _is_selected(store.needs[need_id], rule.select)
+    ]
+    violations: list[dict[str, Any]] = []
+    for need in selected:
+        reason: str | None = _violation(store, need, rule.require)
+        if reason is not None:
+            violations.append({**query.summarize(need), "reason": reason})
+
+    result: dict[str, Any] = {
+        "id": rule.id,
+        "description": rule.description,
+        "checked": len(selected),
+        "passed": not violations,
+        "violation_count": len(violations),
+        "violations": violations[:limit],
+    }
+    if len(violations) > limit:
+        result["truncated"] = True
+    if not selected:
+        # 0 件は「守れている」のではなく、選び方が間違っている可能性が高いので、知らせます。
+        result["note"] = "対象の need が 0 件でした。select の条件が意図どおりか確かめてください。"
+    return result
+
+
+def _check_names(store: NeedsStore, rule: Rule) -> None:
+    """規則に書いた型・ステータス・リンク・フィールドの名前が、プロジェクトにあるかを確かめます。"""
+    prefix: str = f"規則「{rule.id}」の"
+    schema = store.schema
+
+    for type_name in rule.select.types:
+        require_name(f"{prefix} need の型", type_name, schema.types)
+
+    # ステータスは、取り得る値の一覧（ubproject.toml の enum）が分かるときだけ確かめます。
+    status_field = schema.fields.get("status")
+    if status_field is not None and status_field.enum is not None:
+        for status in (*rule.select.statuses, *rule.select.exclude_statuses):
+            require_name(f"{prefix}ステータス", status, status_field.enum)
+
+    for field_name in rule.select.where:
+        require_name(f"{prefix}フィールド", field_name, [*schema.fields, "tags"])
+
+    requirement: Requirement = rule.require
+    if isinstance(requirement, LinkRequirement):
+        require_name(f"{prefix}リンク", requirement.link, schema.links)
+        for type_name in requirement.linked_types:
+            require_name(f"{prefix} need の型", type_name, schema.types)
+    else:
+        require_name(f"{prefix}フィールド", requirement.field, [*schema.fields, "tags"])
+
+
+def _is_selected(need: dict[str, Any], select: Selector) -> bool:
+    """need が select の条件に合うかを判定します（条件はすべて「かつ」）。"""
+    if select.types and need.get("type") not in select.types:
+        return False
+    status: Any = need.get("status")
+    if select.statuses and status not in select.statuses:
+        return False
+    if status in select.exclude_statuses:
+        return False
+    for field_name, candidates in select.where.items():
+        # 候補のどれか 1 つに当てはまればよい、という意味で any を使います。
+        # 一致の判定（tags のようなリストは「含むか」）は search_needs と同じものを使います。
+        if not any(query.matches_value(need.get(field_name), c) for c in candidates):
+            return False
+    return True
+
+
+def _violation(store: NeedsStore, need: dict[str, Any], requirement: Requirement) -> str | None:
+    """need が条件を満たしていなければ、その理由を返します。満たしていれば ``None`` です。"""
+    if isinstance(requirement, FieldRequirement):
+        return _field_violation(need, requirement)
+    return _link_violation(store, need, requirement)
+
+
+def _link_violation(store: NeedsStore, need: dict[str, Any], requirement: LinkRequirement) -> str | None:
+    """リンクの本数が足りているかを確かめます。
+
+    数えるのは、相手の need が実際に存在するリンクだけです。
+    リンク先が存在しない（dead link）ものは、つながっているとは言えないからです。
+    """
+    link = store.schema.links[requirement.link]
+    if requirement.direction == "incoming":
+        # 逆リンク（verifies_back など）に、この need を参照している相手の ID が入っています。
+        partners: list[str] = [str(i) for i in need.get(link.back_field) or [] if str(i) in store.needs]
+    else:
+        # need の一部分（"ID.part"）を指すリンクもあるので、"." より前で need 本体を探します。
+        partners = [
+            base for base in (str(i).split(".", 1)[0] for i in need.get(link.name) or [])
+            if base in store.needs
+        ]
+    if requirement.linked_types:
+        partners = [p for p in partners if store.needs[p].get("type") in requirement.linked_types]
+
+    count: int = len(partners)
+    if count >= requirement.min_count:
+        return None
+
+    partner_types: str = "・".join(requirement.linked_types)
+    if requirement.direction == "incoming":
+        what = f"{partner_types} からの {link.name}" if partner_types else link.name
+        state = "で参照されていません" if count == 0 else f"で参照されているのが {count} 件だけです"
+    else:
+        what = f"{partner_types} への {link.name}" if partner_types else link.name
+        state = "のリンクがありません" if count == 0 else f"のリンクが {count} 件だけです"
+    # 例：「swverif からの verifies で参照されていません（1 件以上必要です）」
+    return f"{what} {state}（{requirement.min_count} 件以上必要です）"
+
+
+def _field_violation(need: dict[str, Any], requirement: FieldRequirement) -> str | None:
+    """フィールドに値が入っているか（または空か）を確かめます。"""
+    value: Any = need.get(requirement.field)
+    has_value: bool = not query.is_empty(value)
+    if requirement.empty and has_value:
+        return f"{requirement.field} に値が残っています: {_preview(value)}"
+    if not requirement.empty and not has_value:
+        return f"{requirement.field} に値が入っていません"
+    return None
+
+
+# -----------------------------------------------------------------------------
+# 注目するもの（status_report に足す内容）
+# -----------------------------------------------------------------------------
+
+def watch_report(store: NeedsStore, config: McpConfig) -> dict[str, Any]:
+    """設定ファイルの [watch] に書いた内容をまとめます。
+
+    Args:
+        store: 読み込んだ needs.json です。
+        config: 読み込んだ設定ファイルです。
+
+    Returns:
+        ``watched``（フィールド名 → 値が入っている need の一覧）と、
+        ``breakdowns``（型とフィールドごとの、値の内訳）です。指定がなければ空の辞書です。
+
+    Raises:
+        UnknownNameError: 書いた型やフィールドの名前がプロジェクトにないとき。
+    """
+    fields: list[str] = [*store.schema.fields, "tags"]
+    needs: list[dict[str, Any]] = [store.needs[k] for k in sorted(store.needs)]
+
+    watched: dict[str, list[dict[str, Any]]] = {}
+    for field_name in config.watch_fields:
+        require_name("注目するフィールド（watch.fields）", field_name, fields)
+        watched[field_name] = [
+            {**query.summarize(need), "value": need[field_name]}
+            for need in needs
+            if not query.is_empty(need.get(field_name))
+        ]
+
+    breakdowns: list[dict[str, Any]] = []
+    for breakdown in config.breakdowns:
+        require_name("内訳の need の型（watch.breakdowns）", breakdown.type, store.schema.types)
+        require_name("内訳のフィールド（watch.breakdowns）", breakdown.field, fields)
+        # 値が入っていない need は "unset" として数えます（数え漏れに気づけるように）。
+        counts: Counter[str] = Counter(
+            str(need.get(breakdown.field) or "unset")
+            for need in needs
+            if need.get("type") == breakdown.type
+        )
+        breakdowns.append({
+            "type": breakdown.type,
+            "field": breakdown.field,
+            "counts": dict(sorted(counts.items())),
+        })
+
+    report: dict[str, Any] = {}
+    if config.watch_fields:
+        report["watched"] = watched
+    if breakdowns:
+        report["breakdowns"] = breakdowns
+    return report
+
+
+def rule_list(config: McpConfig) -> list[dict[str, str]]:
+    """設定にある規則の id と説明の一覧を返します（describe_project で案内するため）。"""
+    return [{"id": rule.id, "description": rule.description} for rule in config.rules]
+
+
+# -----------------------------------------------------------------------------
+# 内部で使う小さな関数
+# -----------------------------------------------------------------------------
+
+def _preview(value: Any) -> str:
+    """理由の文に入れるため、値を短くします。"""
+    text: str = ", ".join(str(v) for v in value) if isinstance(value, list) else str(value)
+    return text if len(text) <= VALUE_PREVIEW else text[: VALUE_PREVIEW - 1] + "…"
