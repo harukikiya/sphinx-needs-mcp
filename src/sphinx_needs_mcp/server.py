@@ -34,7 +34,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from sphinx_needs_mcp import __version__, query
+from sphinx_needs_mcp import __version__, query, rules
+from sphinx_needs_mcp.config import DEFAULT_CONFIG, ConfigError, McpConfig, load_config
 from sphinx_needs_mcp.schema import SchemaError, UnknownNameError
 from sphinx_needs_mcp.store import DEFAULT_NEEDS_JSON, NeedsJsonError, NeedsStore, load_store
 
@@ -57,6 +58,8 @@ INSTRUCTIONS: str = (
     "need の型やリンクの名前はプロジェクトごとに違うので、最初に describe_project で確かめてください。"
     "ID が分かっていれば get_need、分からなければ search_needs、"
     "変更の影響範囲を調べるときは trace、全体の状況は status_report を使います。"
+    "設定ファイル（sphinx-needs-mcp.toml）に網羅の規則があれば、check_rules で"
+    "規則を守れていない need とその理由が分かります。"
     "ツールはすべて読み取り専用です。原稿を直したあとは、ドキュメントをビルドし直してから"
     "問い合わせてください（古い needs.json のときは、結果に warning が付きます）。"
 )
@@ -73,8 +76,9 @@ def build_server(
     needs_json: Path,
     ubproject: Path | None = None,
     docs_dir: Path | None = None,
+    config_path: Path | None = None,
 ) -> MCPServer:
-    """5 つのツールを登録した MCP サーバーを作ります。
+    """6 つのツールを登録した MCP サーバーを作ります。
 
     パスを引数で受け取るのは、テストのときに小さな fixture を読ませるためです。
 
@@ -82,6 +86,8 @@ def build_server(
         needs_json: 読み込む needs.json のパスです。
         ubproject: ubproject.toml のパスです（なくてもかまいません）。
         docs_dir: 原稿のフォルダです。指定すると、原稿が needs.json より新しくないかを調べます。
+        config_path: 設定ファイル（sphinx-needs-mcp.toml）のパスです。
+            ``None`` なら規則と注目するものはありません（check_rules はエラーを返します）。
 
     Returns:
         ツールを登録したサーバーです。
@@ -93,6 +99,10 @@ def build_server(
         # ビルドし直した結果がすぐ反映されるようにするためです。
         # 数百件程度なら数ミリ秒で読めるので、キャッシュ（覚えておく仕組み）は持ちません。
         return load_store(needs_json, ubproject=ubproject, docs_dir=docs_dir)
+
+    def load_optional_config() -> McpConfig | None:
+        # 設定ファイルも呼ばれるたびに読み直します。規則を直したら、すぐに効くようにするためです。
+        return load_config(config_path) if config_path is not None else None
 
     def run(func: Callable[[NeedsStore], dict[str, Any]]) -> dict[str, Any]:
         # どのツールも「読み込む → 問い合わせる → 鮮度の警告を添える」の流れは同じなので、
@@ -107,8 +117,16 @@ def build_server(
 
         型やリンクの名前はプロジェクトごとに違います。
         search_needs や trace を使う前に、まずこれで名前を確かめてください。
+        設定ファイルに網羅の規則があれば、その一覧（rules）も返します。
         """
-        return run(query.describe_project)
+        def describe(store: NeedsStore) -> dict[str, Any]:
+            result: dict[str, Any] = query.describe_project(store)
+            config: McpConfig | None = load_optional_config()
+            if config is not None and config.rules:
+                result["rules"] = rules.rule_list(config)
+            return result
+
+        return run(describe)
 
     @server.tool(annotations=READ_ONLY)
     def get_need(
@@ -186,8 +204,45 @@ def build_server(
 
         型ごと・ステータスごとの件数、型ごと・リンクごとの「リンクを出している数・
         受けている数」、リンク先が存在しない need を含みます。
+        設定ファイルの [watch] に書いたもの（TBD などの注目するフィールドの一覧と、
+        値の内訳）があれば、それも足します。
         """
-        return run(query.status_report)
+        def report(store: NeedsStore) -> dict[str, Any]:
+            result: dict[str, Any] = query.status_report(store)
+            config: McpConfig | None = load_optional_config()
+            if config is not None:
+                result.update(rules.watch_report(store, config))
+            return result
+
+        return run(report)
+
+    @server.tool(annotations=READ_ONLY)
+    def check_rules(
+        rule_id: Annotated[
+            str | None,
+            Field(description="この規則だけを調べます。省略すると、すべての規則を調べます"),
+        ] = None,
+        limit: Annotated[
+            int,
+            Field(description="規則ごとに返す違反の上限（1〜500）", ge=1, le=rules.MAX_VIOLATION_LIMIT),
+        ] = rules.DEFAULT_VIOLATION_LIMIT,
+    ) -> dict[str, Any]:
+        """設定ファイル（sphinx-needs-mcp.toml）の網羅の規則を調べ、守れていない need と理由を返します。
+
+        例：「承認済みのソフトウェア要件は、検証ケースから参照されていること」を守れていない要件。
+        合否を決めるのはビルドです。これは、どこを直せばよいかを細かく調べるためのものです。
+        規則の一覧は describe_project の rules で分かります。
+        """
+        def check(store: NeedsStore) -> dict[str, Any]:
+            config: McpConfig | None = load_optional_config()
+            if config is None:
+                raise FileNotFoundError(
+                    f"規則を書いた設定ファイルがありません。リポジトリのルートに {DEFAULT_CONFIG} を置くか、"
+                    "--config で指定してください（書き方は README の「網羅の規則」にあります）。"
+                )
+            return rules.check_rules(store, config, rule_id=rule_id, limit=limit)
+
+        return run(check)
 
     return server
 
@@ -209,6 +264,7 @@ def _as_tool_error() -> Iterator[None]:
         FileNotFoundError,
         NeedsJsonError,
         SchemaError,
+        ConfigError,
     ) as exc:
         raise ToolError(str(exc)) from exc
 
@@ -227,6 +283,26 @@ def _with_freshness(store: NeedsStore, result: dict[str, Any]) -> dict[str, Any]
 # -----------------------------------------------------------------------------
 # コマンドとして起動したときの入口
 # -----------------------------------------------------------------------------
+
+def resolve_config_path(explicit: Path | None, default: Path = DEFAULT_CONFIG) -> Path | None:
+    """使う設定ファイルを決めます。
+
+    - ``--config`` で指定されていれば、それを使います。ファイルがなくてもそのまま返します。
+      ツールを呼んだときに「見つからない」とはっきり知らせるためです
+      （黙って無視すると、設定が効いていないことに気づけません）
+    - 指定されていなければ、起動したフォルダに既定の名前のファイルがあるときだけ使います
+
+    Args:
+        explicit: ``--config`` で指定されたパスです（指定がなければ ``None``）。
+        default: 既定の設定ファイルの名前です。
+
+    Returns:
+        使う設定ファイルのパスです。使わないときは ``None`` です。
+    """
+    if explicit is not None:
+        return explicit
+    return default if default.is_file() else None
+
 
 def main(argv: list[str] | None = None) -> None:
     """コマンドラインの引数を読み、stdio でサーバーを起動します。
@@ -251,6 +327,11 @@ def main(argv: list[str] | None = None) -> None:
         help="原稿のフォルダ。鮮度の確認と、原稿の場所の表示に使います"
              "（省略すると ubproject.toml のあるフォルダ）",
     )
+    parser.add_argument(
+        "--config", type=Path, default=None,
+        help="網羅の規則などを書いた設定ファイル"
+             f"（省略すると、起動したフォルダの {DEFAULT_CONFIG} があれば使います）",
+    )
     args = parser.parse_args(argv)
 
     # 原稿のフォルダが指定されていなければ、ubproject.toml のあるフォルダを使います。
@@ -259,17 +340,25 @@ def main(argv: list[str] | None = None) -> None:
     if docs_dir is None and args.ubproject is not None:
         docs_dir = args.ubproject.parent
 
+    config_path: Path | None = resolve_config_path(args.config)
+
     # 標準出力は AI とのやり取り専用です。ログは必ず標準エラー出力へ出します。
     logging.basicConfig(
         stream=sys.stderr,
         level=logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
-    log.info("needs.json: %s / ubproject.toml: %s / docs: %s", args.needs_json, args.ubproject, docs_dir)
+    log.info(
+        "needs.json: %s / ubproject.toml: %s / docs: %s / config: %s",
+        args.needs_json, args.ubproject, docs_dir, config_path,
+    )
 
     # needs.json がまだなくても起動はします（ビルドの前に AI のアプリが起動することもあるため）。
     # その場合は、ツールを呼んだときに「ビルドしてください」というエラーを返します。
-    build_server(args.needs_json, ubproject=args.ubproject, docs_dir=docs_dir).run()  # 既定は stdio
+    server = build_server(
+        args.needs_json, ubproject=args.ubproject, docs_dir=docs_dir, config_path=config_path,
+    )
+    server.run()  # 既定は stdio（標準入出力）でつなぎます
 
 
 if __name__ == "__main__":

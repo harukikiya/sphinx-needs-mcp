@@ -117,7 +117,7 @@ def _describe_field(field: FieldInfo, needs: list[dict[str, Any]]) -> dict[str, 
         described["enum"] = list(field.enum)
     else:
         used: set[str] = {
-            str(n[field.name]) for n in needs if not _is_empty(n.get(field.name))
+            str(n[field.name]) for n in needs if not is_empty(n.get(field.name))
         }
         if used:
             described["values"] = sorted(used)[:SAMPLE_VALUES]
@@ -151,14 +151,14 @@ def get_need(store: NeedsStore, need_id: str) -> dict[str, Any]:
     """
     need: dict[str, Any] = _find(store, need_id)
 
-    detail: dict[str, Any] = _summary(need)
+    detail: dict[str, Any] = summarize(need)
     detail["type_title"] = _type_title(store, need)
     detail["tags"] = need.get("tags")
     detail["content"] = need.get("content")
     detail["fields"] = {
         name: need[name]
         for name in store.schema.fields
-        if name != "status" and not _is_empty(need.get(name))
+        if name != "status" and not is_empty(need.get(name))
     }
     detail["links"] = _without_empty({
         "outgoing": _outgoing(store, need),
@@ -224,17 +224,20 @@ def search_needs(
             continue
         if status is not None and need.get("status") != status:
             continue
-        if not all(_matches(need.get(name), value) for name, value in conditions.items()):
+        if not all(matches_value(need.get(name), value) for name, value in conditions.items()):
             continue
         if keyword is not None and keyword not in _haystack(need):
             continue
-        hits.append(_summary(need))
+        hits.append(summarize(need))
 
     return {"count": len(hits), "needs": hits[:limit], "truncated": len(hits) > limit}
 
 
-def _matches(actual: Any, expected: str) -> bool:
-    """フィールドの値が、指定した値と一致するかを判定します。"""
+def matches_value(actual: Any, expected: str) -> bool:
+    """フィールドの値が、指定した値と一致するかを判定します。
+
+    rules.py（規則の select）でも同じ判定を使うので、公開しています。
+    """
     if isinstance(actual, list):
         # tags のようなリストは「含まれているか」で見ます。
         return expected in [str(item) for item in actual]
@@ -284,7 +287,7 @@ def trace(
     links: list[LinkType] = _select_links(store, link_types)
     depth: int = _clamp(max_depth, 1, MAX_DEPTH)
 
-    result: dict[str, Any] = {"root": _summary(root)}
+    result: dict[str, Any] = {"root": summarize(root)}
     if direction in ("up", "both"):
         # 上流：need の「refines」などのフィールドに書かれた先へ進みます。
         up_fields = [(link.name, link.name) for link in links]
@@ -339,7 +342,7 @@ def _walk(
                     seen.add(target)
                     next_frontier.append(target)
                     found.append({
-                        **_summary(store.needs[target]),
+                        **summarize(store.needs[target]),
                         "via": via,
                         "from": current,
                         "depth": depth,
@@ -421,7 +424,7 @@ def status_report(store: NeedsStore) -> dict[str, Any]:
 
 
 # -----------------------------------------------------------------------------
-# 内部で使う小さな関数
+# 小さな関数（名前が _ で始まるものはこのモジュールの中だけで使います）
 # -----------------------------------------------------------------------------
 
 def _find(store: NeedsStore, need_id: str) -> dict[str, Any]:
@@ -441,8 +444,11 @@ def _find(store: NeedsStore, need_id: str) -> dict[str, Any]:
     raise NeedNotFoundError(f"{need_id} は needs.json にありません。{hint}")
 
 
-def _summary(need: dict[str, Any]) -> dict[str, Any]:
-    """一覧で使う要約（ID・型・タイトル・ステータス）を作ります。"""
+def summarize(need: dict[str, Any]) -> dict[str, Any]:
+    """一覧で使う要約（ID・型・タイトル・ステータス）を作ります。
+
+    rules.py（違反の一覧）でも同じ形にそろえたいので、公開しています。
+    """
     return _without_empty({field: need.get(field) for field in SUMMARY_FIELDS})
 
 
@@ -484,14 +490,17 @@ def _dead_links(store: NeedsStore, need: dict[str, Any]) -> list[str]:
     return missing
 
 
-def _is_empty(value: Any) -> bool:
-    """値が「空」かどうかを判定します（None・空文字・空のリスト・空の辞書）。"""
+def is_empty(value: Any) -> bool:
+    """値が「空」かどうかを判定します（None・空文字・空のリスト・空の辞書）。
+
+    「空」の考え方がモジュールごとにずれないよう、rules.py からもこれを使います。
+    """
     return value is None or value == "" or value == [] or value == {}
 
 
 def _without_empty(data: dict[str, Any]) -> dict[str, Any]:
     """辞書から、値が空の項目を取り除きます。"""
-    return {key: value for key, value in data.items() if not _is_empty(value)}
+    return {key: value for key, value in data.items() if not is_empty(value)}
 
 
 def _clamp(value: int, low: int, high: int) -> int:

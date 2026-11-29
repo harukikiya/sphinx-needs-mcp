@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from sphinx_needs_mcp.config import McpConfig, load_config
 from sphinx_needs_mcp.store import NeedsStore, load_store
 
 #: fixture を置いているフォルダです。
@@ -24,6 +25,9 @@ SAMPLE_DOCS: Path = FIXTURE_DIR / "sample_project" / "docs"
 
 #: サンプルプロジェクトの ubproject.toml です。
 SAMPLE_UBPROJECT: Path = SAMPLE_DOCS / "ubproject.toml"
+
+#: サンプルプロジェクトの設定ファイル（網羅の規則と注目するもの）です。
+SAMPLE_CONFIG: Path = FIXTURE_DIR / "sample_project" / "sphinx-needs-mcp.toml"
 
 #: 版ごとの needs.json です（scripts/make_fixtures.py が作ります）。
 NEEDS_JSON_FILES: list[Path] = sorted(FIXTURE_DIR.glob("needs-sphinx-needs-*.json"))
@@ -50,6 +54,12 @@ def store(needs_json: Path) -> NeedsStore:
 def bare_store(needs_json: Path) -> NeedsStore:
     """needs.json だけで読み込んだストアです（ubproject.toml がないプロジェクトの代わり）。"""
     return load_store(needs_json)
+
+
+@pytest.fixture
+def config() -> McpConfig:
+    """サンプルプロジェクトの設定ファイルを読み込んだものです。"""
+    return load_config(SAMPLE_CONFIG)
 
 
 @pytest.fixture

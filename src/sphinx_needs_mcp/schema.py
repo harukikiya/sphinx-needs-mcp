@@ -349,13 +349,20 @@ def merge_ubproject(schema: ProjectSchema, path: Path) -> ProjectSchema:
 # 名前の確認
 # -----------------------------------------------------------------------------
 
-def require_name(kind: str, name: str, candidates: Iterable[str]) -> str:
+def require_name(
+    kind: str,
+    name: str,
+    candidates: Iterable[str],
+    place: str = "このプロジェクト",
+) -> str:
     """名前が候補の中にあるかを確かめ、なければ分かりやすいエラーにします。
 
     Args:
         kind: エラーメッセージに使う種類の名前です（例：``"need の型"``）。
         name: 確かめる名前です。
         candidates: 使える名前の一覧です。
+        place: 名前を探した場所です。メッセージの「〜にありません」に入ります
+            （例：規則の id なら ``"設定ファイル"``）。
 
     Returns:
         確かめた名前（そのまま返します）。
@@ -369,6 +376,6 @@ def require_name(kind: str, name: str, candidates: Iterable[str]) -> str:
     close: list[str] = difflib.get_close_matches(name, available, n=3, cutoff=0.5)
     hint: str = f"近い候補: {', '.join(close)}。" if close else ""
     raise UnknownNameError(
-        f"{kind}「{name}」はこのプロジェクトにありません。"
+        f"{kind}「{name}」は{place}にありません。"
         f"使えるもの: {', '.join(available) or '（なし）'}。{hint}"
     )

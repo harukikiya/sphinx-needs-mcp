@@ -23,10 +23,13 @@ src/sphinx_needs_mcp/
 ├── schema.py   プロジェクトの型・リンク・フィールドを読み取る（needs.json と ubproject.toml）
 ├── store.py    needs.json を読み込み、NeedsStore にまとめる（鮮度の確認もここ）
 ├── query.py    取得・検索・トレース・集計の中身（MCP に依存しない）
-└── server.py   query.py を MCP のツールとして公開する薄い殻と、コマンドの入口
+├── config.py   設定ファイル（sphinx-needs-mcp.toml）の規則と [watch] を読み、書き方を確かめる
+├── rules.py    規則を need に当てはめ、違反と理由を返す（MCP に依存しない）
+└── server.py   上の関数を MCP のツールとして公開する薄い殻と、コマンドの入口
 tests/
-├── fixtures/sample_project/   テスト用の小さな sphinx-needs プロジェクト
-└── fixtures/needs-sphinx-needs-*.json   上をビルドして作った needs.json（版ごと）
+├── fixtures/sample_project/docs/   テスト用の小さな sphinx-needs プロジェクトの原稿
+├── fixtures/sample_project/sphinx-needs-mcp.toml   テスト用の設定ファイル（規則と [watch]）
+└── fixtures/needs-sphinx-needs-*.json   上の原稿をビルドして作った needs.json（版ごと）
 scripts/make_fixtures.py       fixture を作り直すスクリプト
 ```
 
@@ -44,6 +47,9 @@ scripts/make_fixtures.py       fixture を作り直すスクリプト
 - ツールはすべて読み取り専用にします（`READ_ONLY` の注釈を付けます）。書き込みをするツールを
   足したくなったら、先に issue で相談します
 - 合否の判定はしません。判定は Sphinx のビルド（`needs_warnings`）に任せます
+  （`check_rules` は「どの need が、なぜ守れていないか」を調べるためのものです）
+- 設定ファイルの規則は、実行しなくても意味が分かる形（TOML の表）で書きます。
+  Python の式を eval するような仕組みは入れません
 - 想定内の失敗（ID がない、名前の間違いなど）は、理由と直し方が分かるメッセージにして
   `ToolError` で返します（`server.py` の `_as_tool_error`）
 - **標準出力に print() しません。** stdio では標準出力が MCP のやり取り専用だからです。
