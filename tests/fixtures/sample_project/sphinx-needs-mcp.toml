@@ -1,0 +1,53 @@
+# テスト用プロジェクトの設定ファイルです。
+#
+# rp2040-temp-monitor の status_report にあった、プロジェクト固有の集計
+# （検証ケースのない SWR、TBD の一覧、検証環境ごとの件数）を、
+# 規則と [watch] で書き直したものです。test_rules.py で、同じ結果が出ることを確かめています。
+
+# -- 網羅の規則 -------------------------------------------------------------------
+
+[[rules]]
+id = "swreq-is-verified"
+description = "廃止していないソフトウェア要件は、検証ケースから参照されていること"
+select = { type = "swreq", exclude_status = "obsolete" }
+require = { incoming = "verifies", linked_type = "swverif" }
+
+[[rules]]
+id = "swreq-refines-sysreq"
+description = "ソフトウェア要件は、システム要件を詳細化していること"
+select = { type = "swreq" }
+require = { outgoing = "refines", linked_type = "sysreq" }
+
+[[rules]]
+id = "sysreq-is-refined"
+description = "廃止していないシステム要件は、ソフトウェア要件に詳細化されていること"
+select = { type = "sysreq", status = ["draft", "approved"] }
+require = { incoming = "refines" }
+
+[[rules]]
+id = "approved-has-no-structural-tbd"
+description = "承認済みの need に、構造的 TBD（tbd_items）を残さないこと"
+select = { status = "approved" }
+require = { field = "tbd_items", empty = true }
+
+# 表を分けて書く形でも、同じ意味になります（[rules.select] は直前の [[rules]] に入ります）。
+[[rules]]
+id = "verification-has-environment"
+description = "検証ケースには、実施する環境を書くこと"
+
+[rules.select]
+type = "swverif"
+
+[rules.require]
+field = "environment"
+
+# -- 注目するもの（status_report に足されます） ----------------------------------------
+
+[watch]
+# 値が入っていたら一覧に出すフィールドです。
+fields = ["tbd_items", "open_params"]
+
+# 型ごとに、フィールドの値の内訳（件数）を出します。
+[[watch.breakdowns]]
+type = "swverif"
+field = "environment"

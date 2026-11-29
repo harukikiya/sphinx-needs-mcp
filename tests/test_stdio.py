@@ -15,7 +15,7 @@ import pytest
 from mcp import StdioServerParameters
 from mcp.client import Client
 
-from .conftest import NEEDS_JSON_FILES, SAMPLE_UBPROJECT
+from .conftest import NEEDS_JSON_FILES, SAMPLE_CONFIG, SAMPLE_UBPROJECT
 
 pytestmark = pytest.mark.anyio
 
@@ -29,13 +29,19 @@ async def test_server_works_over_stdio() -> None:
             "-m", "sphinx_needs_mcp",
             "--needs-json", str(needs_json),
             "--ubproject", str(SAMPLE_UBPROJECT),
+            "--config", str(SAMPLE_CONFIG),
         ],
     )
     async with Client(params) as client:
         tools = await client.list_tools()
         result = await client.call_tool("describe_project", {})
+        checked = await client.call_tool("check_rules", {})
 
     assert "describe_project" in {tool.name for tool in tools.tools}
     assert not result.is_error
     assert result.structured_content is not None
     assert result.structured_content["project"] == "サンプル温度ノード"
+    # 設定ファイルも、コマンドの引数（--config）から読めていることを確かめます。
+    assert not checked.is_error
+    assert checked.structured_content is not None
+    assert checked.structured_content["summary"]["failed"] == 2

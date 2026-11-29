@@ -13,17 +13,17 @@ from pathlib import Path
 import pytest
 from mcp.client import Client
 
-from sphinx_needs_mcp.server import build_server
+from sphinx_needs_mcp.server import build_server, resolve_config_path
 
-from .conftest import SAMPLE_DOCS, SAMPLE_UBPROJECT
+from .conftest import SAMPLE_CONFIG, SAMPLE_DOCS, SAMPLE_UBPROJECT
 
 # このファイルのテストは、すべて非同期（async）で動かします。
 pytestmark = pytest.mark.anyio
 
-TOOL_NAMES = {"describe_project", "get_need", "search_needs", "trace", "status_report"}
+TOOL_NAMES = {"describe_project", "get_need", "search_needs", "trace", "status_report", "check_rules"}
 
 
-async def test_five_read_only_tools_are_listed(needs_json: Path) -> None:
+async def test_six_read_only_tools_are_listed(needs_json: Path) -> None:
     async with Client(build_server(needs_json)) as client:
         result = await client.list_tools()
     assert {tool.name for tool in result.tools} == TOOL_NAMES
@@ -95,3 +95,97 @@ async def test_stale_needs_json_adds_a_warning(tmp_path: Path, needs_json: Path)
         result = await client.call_tool("status_report", {})
     assert result.structured_content is not None
     assert "system.md" in result.structured_content["warning"]
+
+
+# -----------------------------------------------------------------------------
+# 設定ファイル（網羅の規則と注目するもの）
+# -----------------------------------------------------------------------------
+
+def server_with_config(needs_json: Path, config_path: Path | None = SAMPLE_CONFIG):
+    """サンプルの ubproject.toml と設定ファイルを使うサーバーを作ります。"""
+    return build_server(needs_json, ubproject=SAMPLE_UBPROJECT, config_path=config_path)
+
+
+async def test_check_rules_returns_violations(needs_json: Path) -> None:
+    async with Client(server_with_config(needs_json)) as client:
+        result = await client.call_tool("check_rules", {})
+    assert not result.is_error
+    assert result.structured_content is not None
+    assert result.structured_content["summary"]["failed"] == 2
+
+
+async def test_check_rules_can_check_one_rule(needs_json: Path) -> None:
+    async with Client(server_with_config(needs_json)) as client:
+        result = await client.call_tool("check_rules", {"rule_id": "sysreq-is-refined"})
+    assert result.structured_content is not None
+    only = result.structured_content["rules"]
+    assert [rule["id"] for rule in only] == ["sysreq-is-refined"]
+    assert only[0]["violations"][0]["id"] == "SYS_003"
+
+
+async def test_check_rules_without_config_explains_what_to_do(needs_json: Path) -> None:
+    async with Client(server_with_config(needs_json, config_path=None)) as client:
+        result = await client.call_tool("check_rules", {})
+    assert result.is_error
+    assert "sphinx-needs-mcp.toml" in result.content[0].text
+
+
+async def test_broken_config_reaches_the_model_as_a_message(tmp_path: Path, needs_json: Path) -> None:
+    broken = tmp_path / "sphinx-needs-mcp.toml"
+    broken.write_text(
+        '[[rules]]\nid = "a"\nrequire = { incoming = "verifies", field = "x" }\n', encoding="utf-8",
+    )
+    async with Client(server_with_config(needs_json, config_path=broken)) as client:
+        result = await client.call_tool("check_rules", {})
+    assert result.is_error
+    assert "どれか 1 つだけ" in result.content[0].text
+
+
+async def test_explicit_missing_config_is_not_ignored(tmp_path: Path, needs_json: Path) -> None:
+    """--config で指定したファイルがないときは、黙って無視せずに知らせます。"""
+    async with Client(server_with_config(needs_json, config_path=tmp_path / "none.toml")) as client:
+        result = await client.call_tool("status_report", {})
+    assert result.is_error
+    assert "設定ファイルが見つかりません" in result.content[0].text
+
+
+async def test_status_report_includes_watch(needs_json: Path) -> None:
+    async with Client(server_with_config(needs_json)) as client:
+        result = await client.call_tool("status_report", {})
+    assert result.structured_content is not None
+    assert [item["id"] for item in result.structured_content["watched"]["tbd_items"]] == ["SWR_003"]
+    assert result.structured_content["breakdowns"][0]["field"] == "environment"
+
+
+async def test_status_report_without_config_has_no_watch(needs_json: Path) -> None:
+    async with Client(server_with_config(needs_json, config_path=None)) as client:
+        result = await client.call_tool("status_report", {})
+    assert result.structured_content is not None
+    assert "watched" not in result.structured_content
+
+
+async def test_describe_project_lists_rules(needs_json: Path) -> None:
+    """AI が check_rules を使えると気づけるように、describe_project で規則の一覧を見せます。"""
+    async with Client(server_with_config(needs_json)) as client:
+        result = await client.call_tool("describe_project", {})
+    assert result.structured_content is not None
+    assert result.structured_content["rules"][0]["id"] == "swreq-is-verified"
+
+
+# -----------------------------------------------------------------------------
+# 設定ファイルの選び方（コマンドの引数）
+# -----------------------------------------------------------------------------
+
+def test_explicit_config_is_used_even_if_missing(tmp_path: Path) -> None:
+    explicit = tmp_path / "none.toml"
+    assert resolve_config_path(explicit, default=tmp_path / "sphinx-needs-mcp.toml") == explicit
+
+
+def test_default_config_is_used_when_present(tmp_path: Path) -> None:
+    default = tmp_path / "sphinx-needs-mcp.toml"
+    default.write_text("", encoding="utf-8")
+    assert resolve_config_path(None, default=default) == default
+
+
+def test_no_config_when_default_is_absent(tmp_path: Path) -> None:
+    assert resolve_config_path(None, default=tmp_path / "sphinx-needs-mcp.toml") is None
