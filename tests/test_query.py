@@ -1,4 +1,4 @@
-"""query.py のテストです。取得・検索・トレース・集計の結果を確かめます。
+"""query.py のテストです。取得・検索・トレース・影響範囲・集計・コードからの逆引きの結果を確かめます。
 
 サンプルプロジェクトのつながりは次のとおりです（矢印はリンクの向き）::
 
@@ -9,17 +9,24 @@
     SYS_003（派生する要件なし）
 
 わざと「検証ケースのない SWR_002」と「派生要件のない SYS_003」を入れてあります。
+コードのタグ（tests/fixtures/sample_project の src と unittest）は、test_code.py の先頭に一覧があります。
 """
 from __future__ import annotations
 
+import dataclasses
+from pathlib import Path
 from typing import Any
 
 import pytest
 
 from sphinx_needs_mcp import query
+from sphinx_needs_mcp.code import CodeIndex, scan_code
+from sphinx_needs_mcp.config import CodeConfig
 from sphinx_needs_mcp.query import NeedNotFoundError
 from sphinx_needs_mcp.schema import LinkType, NeedType, ProjectSchema, UnknownNameError
 from sphinx_needs_mcp.store import NeedsStore
+
+from .conftest import SAMPLE_PROJECT
 
 
 def make_store(needs: dict[str, dict[str, Any]]) -> NeedsStore:
@@ -99,6 +106,21 @@ def test_get_need_drops_internal_fields(store: NeedsStore) -> None:
 
 def test_get_need_ignores_case(store: NeedsStore) -> None:
     assert query.get_need(store, " swr_001 ")["id"] == "SWR_001"
+
+
+def test_get_need_lists_code_locations(store: NeedsStore, code_index: CodeIndex) -> None:
+    """コードのタグの索引を渡すと、この need を参照しているコードの場所が、タグの名前ごとに付きます。"""
+    detail = query.get_need(store, "SWR_001", code=code_index)
+    assert detail["code"] == {
+        "satisfies": ["src/can_frame.c:13", "src/temp_sensor.c:11", "src/temp_sensor.h:14"],
+        "verifies": ["unittest/test_temp_sensor.c:12"],
+    }
+
+
+def test_get_need_has_no_code_key_without_references(store: NeedsStore, code_index: CodeIndex) -> None:
+    assert "code" not in query.get_need(store, "SWR_001")
+    # 索引があっても、コードから参照されていない need には付けません。
+    assert "code" not in query.get_need(store, "SWR_002", code=code_index)
 
 
 def test_unknown_id_suggests_close_ids(store: NeedsStore) -> None:
@@ -225,6 +247,111 @@ def test_trace_stops_on_cycles() -> None:
 
 
 # -----------------------------------------------------------------------------
+# impact
+# -----------------------------------------------------------------------------
+
+def test_impact_collects_downstream_of_a_change(store: NeedsStore) -> None:
+    result = query.impact(store, ["SYS_001"])
+    assert ids(result["changed"]) == ["SYS_001"]
+    assert [(i["id"], i["depth"], i["via"], i["from"]) for i in result["impacted"]] == [
+        ("SWR_001", 1, "refines", "SYS_001"),
+        ("SWR_002", 1, "refines", "SYS_001"),
+        ("SWV_001", 2, "verifies", "SWR_001"),
+        ("SWV_002", 2, "verifies", "SWR_001"),
+    ]
+    assert result["total"] == 4
+    assert result["counts"] == {"swreq": 2, "swverif": 2}
+    assert "not_found" not in result
+    assert "code_files" not in result  # コードの索引を渡していないので、ありません
+
+
+def test_impact_merges_several_changes_without_duplicates(store: NeedsStore) -> None:
+    """SWV_002 は SWR_001 と SWR_003 の両方を検証しているので、SYS_001 からも SYS_002 からも届きます。"""
+    result = query.impact(store, ["SYS_002", "SYS_001"])
+    assert ids(result["changed"]) == ["SYS_001", "SYS_002"]
+    assert ids(result["impacted"]) == ["SWR_001", "SWR_002", "SWR_003", "SWR_004", "SWV_001", "SWV_002"]
+    swv_002 = next(item for item in result["impacted"] if item["id"] == "SWV_002")
+    assert swv_002["reached_from"] == ["SYS_001", "SYS_002"]
+    # 同じ近さの道が 2 つあるときは、ID が先の変更（SYS_001）から来た道を残します。
+    assert swv_002["from"] == "SWR_001"
+
+
+def test_impact_does_not_list_changed_needs(store: NeedsStore) -> None:
+    """変更した need 同士がつながっていても、変更した need は impacted に入れません。"""
+    result = query.impact(store, ["SYS_001", "SWR_001"])
+    assert "SWR_001" not in ids(result["impacted"])
+    swv_001 = next(item for item in result["impacted"] if item["id"] == "SWV_001")
+    # SWV_001 へは SWR_001 から 1 段、SYS_001 から 2 段で届くので、近いほうの道を残します。
+    assert (swv_001["depth"], swv_001["from"]) == (1, "SWR_001")
+    assert swv_001["reached_from"] == ["SWR_001", "SYS_001"]
+
+
+def test_impact_ignores_case_and_duplicates(store: NeedsStore) -> None:
+    result = query.impact(store, ["sys_001", "SYS_001", " SYS_001 "])
+    assert ids(result["changed"]) == ["SYS_001"]
+    assert result["total"] == 4
+    assert all(item["reached_from"] == ["SYS_001"] for item in result["impacted"])
+
+
+def test_impact_can_limit_links_and_depth(store: NeedsStore) -> None:
+    assert ids(query.impact(store, ["SYS_001"], link_types=["refines"])["impacted"]) == ["SWR_001", "SWR_002"]
+    assert ids(query.impact(store, ["SYS_001"], max_depth=1)["impacted"]) == ["SWR_001", "SWR_002"]
+    with pytest.raises(UnknownNameError, match="近い候補: refines"):
+        query.impact(store, ["SYS_001"], link_types=["refine"])
+
+
+def test_impact_reports_unknown_ids_with_hints(store: NeedsStore) -> None:
+    result = query.impact(store, ["SWR_005", "SYS_002"])
+    assert ids(result["changed"]) == ["SYS_002"]
+    assert [item["id"] for item in result["not_found"]] == ["SWR_005"]
+    assert "近い ID" in result["not_found"][0]["message"]
+    assert "linked_from" not in result["not_found"][0]  # どの need からもリンクされていません
+
+
+def test_impact_of_a_deleted_need_follows_dangling_links(store: NeedsStore) -> None:
+    """削除した need の ID でも、まだその ID にリンクしている need（リンク切れ）を集めます。"""
+    # SWR_001 を消したあとの needs.json の代わりに、ストアから SWR_001 だけを取り除きます。
+    deleted = dataclasses.replace(store, needs={k: v for k, v in store.needs.items() if k != "SWR_001"})
+    result = query.impact(deleted, ["SWR_001"])
+    assert result["changed"] == []
+    assert result["not_found"][0]["linked_from"] == ["SWV_001", "SWV_002"]
+    assert "それらのリンクも直す必要があります" in result["not_found"][0]["message"]
+    assert [(i["id"], i["depth"], i["via"], i["from"]) for i in result["impacted"]] == [
+        ("SWV_001", 1, "verifies", "SWR_001"),
+        ("SWV_002", 1, "verifies", "SWR_001"),
+    ]
+
+
+def test_impact_of_a_deleted_need_goes_further_down() -> None:
+    """リンク切れの need から先も、ふつうにたどります（A は削除済み、B は A を、C は B を詳細化）。"""
+    store = make_store({
+        "B": {"id": "B", "type": "req", "title": "B", "refines": ["A"], "refines_back": ["C"]},
+        "C": {"id": "C", "type": "req", "title": "C", "refines": ["B"]},
+    })
+    result = query.impact(store, ["A"])
+    assert [(i["id"], i["depth"], i["from"]) for i in result["impacted"]] == [("B", 1, "A"), ("C", 2, "B")]
+    assert ids(query.impact(store, ["A"], max_depth=1)["impacted"]) == ["B"]
+
+
+def test_impact_lists_related_code_files(store: NeedsStore, code_index: CodeIndex) -> None:
+    result = query.impact(store, ["SYS_002"], code=code_index)
+    assert result["code_files"] == [
+        {"path": "src/can_frame.c", "needs": ["SWR_003"]},
+        {"path": "src/old_protocol.c", "needs": ["SWR_004"]},
+    ]
+
+
+def test_impact_code_files_include_deleted_ids(store: NeedsStore, code_index: CodeIndex) -> None:
+    """消した need をまだ参照しているコードも、直す必要があるので知らせます。"""
+    result = query.impact(store, ["SWR_999"], code=code_index)
+    assert result["code_files"] == [{"path": "src/old_protocol.c", "needs": ["SWR_999"]}]
+
+
+def test_impact_of_nothing_is_empty(store: NeedsStore) -> None:
+    assert query.impact(store, [" "]) == {"changed": [], "total": 0, "counts": {}, "impacted": []}
+
+
+# -----------------------------------------------------------------------------
 # status_report
 # -----------------------------------------------------------------------------
 
@@ -248,3 +375,82 @@ def test_report_shows_link_coverage(store: NeedsStore) -> None:
 
 def test_report_without_dead_links_has_no_key(store: NeedsStore) -> None:
     assert "dead_links" not in query.status_report(store)
+
+
+# -----------------------------------------------------------------------------
+# needs_in_code
+# -----------------------------------------------------------------------------
+
+def test_needs_in_code_overview(store: NeedsStore, code_index: CodeIndex) -> None:
+    overview = query.needs_in_code(store, code_index)
+    assert overview["paths"] == ["src", "unittest"]
+    assert (overview["files"], overview["tags"]) == (5, 8)
+    # swreq は、@satisfies から SWR_001・SWR_003・SWR_004 の 3 件、@verifies から SWR_001 の 1 件です。
+    assert overview["needs_with_code"] == {
+        "swreq": {"satisfies": 3, "verifies": 1, "of": 4},
+        "swverif": {"satisfies": 0, "verifies": 0, "of": 2},
+        "sysreq": {"satisfies": 0, "verifies": 0, "of": 3},
+    }
+    assert overview["problems"] == [
+        {"location": "src/old_protocol.c:17", "problem": "needs.json にない ID です: SWR_999"},
+        {
+            "location": "src/old_protocol.c:18",
+            "problem": "ID の形になっていません: swr_003（SWR_003 のことかもしれません）",
+        },
+        {"location": "src/old_protocol.c:19", "problem": "@satisfies のあとに ID がありません"},
+    ]
+    assert "missing_paths" not in overview
+    assert "note" not in overview
+
+
+def test_needs_in_code_for_one_file(store: NeedsStore, code_index: CodeIndex) -> None:
+    result = query.needs_in_code(store, code_index, path="src/can_frame.c")
+    assert result["files"] == ["src/can_frame.c"]
+    assert result["tags"] == [{
+        "location": "src/can_frame.c:13",
+        "tag": "satisfies",
+        "needs": [query.summarize(store.needs["SWR_001"]), query.summarize(store.needs["SWR_003"])],
+    }]
+
+
+def test_needs_in_code_for_a_folder(store: NeedsStore, code_index: CodeIndex) -> None:
+    result = query.needs_in_code(store, code_index, path="./unittest/")
+    assert result["path"] == "unittest"
+    assert [tag["location"] for tag in result["tags"]] == ["unittest/test_temp_sensor.c:12"]
+    assert len(query.needs_in_code(store, code_index, path=".")["files"]) == 5
+
+
+def test_needs_in_code_accepts_windows_and_absolute_paths(store: NeedsStore, code_index: CodeIndex) -> None:
+    assert query.needs_in_code(store, code_index, path="src\\temp_sensor.h")["files"] == ["src/temp_sensor.h"]
+    absolute: str = (SAMPLE_PROJECT / "src" / "temp_sensor.h").as_posix()
+    assert query.needs_in_code(store, code_index, path=absolute)["files"] == ["src/temp_sensor.h"]
+
+
+def test_needs_in_code_shows_problems_per_tag(store: NeedsStore, code_index: CodeIndex) -> None:
+    tags = query.needs_in_code(store, code_index, path="src/old_protocol.c")["tags"]
+    assert [tag.get("problems") for tag in tags] == [
+        None,  # SWR_004 は needs.json にあるので、問題はありません
+        ["needs.json にない ID です: SWR_999"],
+        ["ID の形になっていません: swr_003（SWR_003 のことかもしれません）"],
+        ["@satisfies のあとに ID がありません"],
+    ]
+
+
+def test_needs_in_code_rejects_paths_that_were_not_read(store: NeedsStore, code_index: CodeIndex) -> None:
+    with pytest.raises(UnknownNameError, match="近い候補: src/temp_sensor.c"):
+        query.needs_in_code(store, code_index, path="src/temp_sensr.c")
+
+
+def test_needs_in_code_for_a_file_without_tags(store: NeedsStore, tmp_path: Path) -> None:
+    (tmp_path / "plain.c").write_text("int counter;\n", encoding="utf-8")
+    index = scan_code(CodeConfig(root=tmp_path, paths=(".",)))
+    result = query.needs_in_code(store, index, path="plain.c")
+    assert result["tags"] == []
+    assert "タグがありません" in result["note"]
+
+
+def test_needs_in_code_notes_when_nothing_was_read(store: NeedsStore, tmp_path: Path) -> None:
+    index = scan_code(CodeConfig(root=tmp_path, paths=("src",)))
+    overview = query.needs_in_code(store, index)
+    assert overview["missing_paths"] == ["src"]
+    assert "1 つもありませんでした" in overview["note"]

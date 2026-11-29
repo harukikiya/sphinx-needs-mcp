@@ -1,4 +1,4 @@
-"""問い合わせの中身（取得・検索・トレース・集計）をまとめたモジュールです。
+"""問い合わせの中身（取得・検索・トレース・影響範囲・集計・コードからの逆引き）をまとめたモジュールです。
 
 このモジュールの関数は、どれも ``NeedsStore`` を受け取って、JSON にそのまま変換できる
 辞書を返します。MCP には依存していないので、テストや CI のスクリプトからも直接呼べます。
@@ -15,11 +15,15 @@ needs.json の need 1 件には、sphinx-needs が内部で使うフィールド
 """
 from __future__ import annotations
 
+import contextlib
 import difflib
+import os
 from collections import Counter
+from pathlib import Path
 from typing import Any, Literal
 
-from sphinx_needs_mcp.schema import FieldInfo, LinkType, require_name
+from sphinx_needs_mcp.code import MAX_CODE_FILES, CodeIndex, CodeTag
+from sphinx_needs_mcp.schema import FieldInfo, LinkType, UnknownNameError, require_name
 from sphinx_needs_mcp.store import NeedsStore, source_of
 
 # -----------------------------------------------------------------------------
@@ -128,12 +132,13 @@ def _describe_field(field: FieldInfo, needs: list[dict[str, Any]]) -> dict[str, 
 # 1 件の詳細
 # -----------------------------------------------------------------------------
 
-def get_need(store: NeedsStore, need_id: str) -> dict[str, Any]:
+def get_need(store: NeedsStore, need_id: str, code: CodeIndex | None = None) -> dict[str, Any]:
     """need 1 件の詳細を返します。
 
     Args:
         store: 読み込んだ needs.json です。
         need_id: need の ID です（例：``"SWR_012"``）。大文字・小文字の違いは気にしません。
+        code: コードのタグの索引です。渡すと、この need を参照しているコードの場所も返します。
 
     Returns:
         要約のフィールドに加えて、次を含む辞書です。
@@ -144,6 +149,7 @@ def get_need(store: NeedsStore, need_id: str) -> dict[str, Any]:
         - ``links``：``outgoing``（この need から出ているリンク）と
           ``incoming``（この need に向かってくるリンク）。どちらも「リンク名 → ID の一覧」です
         - ``source``：原稿の場所（「ファイル:行」）
+        - ``code``：この need を参照しているコードの場所。「タグの名前 → 場所の一覧」です（あるときだけ）
         - ``dead_links``：リンク先が存在しない ID（あるときだけ）
 
     Raises:
@@ -165,6 +171,8 @@ def get_need(store: NeedsStore, need_id: str) -> dict[str, Any]:
         "incoming": _incoming(store, need),
     })
     detail["source"] = source_of(store, need)
+    if code is not None:
+        detail["code"] = code.locations(str(need["id"]))
     detail["dead_links"] = _dead_links(store, need)
     return _without_empty(detail)
 
@@ -354,14 +362,191 @@ def _walk(
 
 
 # -----------------------------------------------------------------------------
+# 変更の影響範囲
+# -----------------------------------------------------------------------------
+
+def impact(
+    store: NeedsStore,
+    need_ids: list[str],
+    link_types: list[str] | None = None,
+    max_depth: int = MAX_DEPTH,
+    code: CodeIndex | None = None,
+) -> dict[str, Any]:
+    """変更した need の集まりから、影響を受ける下流の need を、重複なく集めます。
+
+    PR のレビューや、変更を計画するときに使います。たとえば SYS_001 を変えたら、
+    それを詳細化した SWR_001・SWR_002 と、さらにそれらを検証する SWV_001・SWV_002 が
+    見直しの対象になります。trace の down を ID ごとに呼んで、結果を手でまとめる代わりに、
+    1 回で全体が分かります。
+
+    削除した need の ID も渡せます。needs.json にはもうありませんが、まだその ID に
+    リンクしている need（リンク切れになっているもの）を、影響を受けるものとして集めます。
+
+    Args:
+        store: 読み込んだ needs.json です。
+        need_ids: 変更した（する）need の ID の一覧です。大文字・小文字の違いは気にしません。
+        link_types: たどるリンクの名前です。省略すると、すべてのリンクをたどります。
+        max_depth: たどる段数の上限です（1〜10）。影響を見落とさないように、
+            既定では上限の 10 段までたどります（trace の既定は 3 段です）。
+        code: コードのタグの索引です。渡すと、関係するコードのファイル（code_files）も返します。
+
+    Returns:
+        次を含む辞書です。
+
+        - ``changed``：渡した ID のうち、needs.json にある need の要約
+        - ``not_found``：needs.json にない ID（あるときだけ）。まだリンクしている need も添えます
+        - ``total`` と ``counts``：影響を受ける need の数と、型ごとの数
+        - ``impacted``：影響を受ける need の一覧（近い順）。要約に、trace と同じ意味の
+          ``depth``・``via``・``from`` と、``reached_from``（変更した ID のうち、
+          どれからたどり着いたか）を足したものです。変更した need 自身は入れません
+        - ``code_files``：変更した need と影響を受ける need を参照しているファイルと、
+          そこで参照している ID（code を渡したときだけ）
+
+    Raises:
+        UnknownNameError: リンクの名前がプロジェクトにないとき。
+    """
+    links: list[LinkType] = _select_links(store, link_types)
+    depth: int = _clamp(max_depth, 1, MAX_DEPTH)
+    # 下流は、sphinx-needs が作った逆リンク（refines_back など）をたどると見つかります。
+    down_fields: list[tuple[str, str]] = [(link.back_field, link.name) for link in links]
+
+    changed: dict[str, dict[str, Any]] = {}  # ID → need（needs.json にあるもの）
+    not_found: list[dict[str, Any]] = []
+    walks: list[tuple[str, list[dict[str, Any]]]] = []  # （変更した ID, そこから下流をたどった結果）
+    for raw_id in need_ids:
+        key: str = raw_id.strip()
+        if not key:
+            continue
+        try:
+            need: dict[str, Any] = _find(store, key)
+        except NeedNotFoundError as exc:
+            if any(item["id"] == key for item in not_found):
+                continue  # 同じ ID が 2 回渡されたときは、1 回分だけ数えます
+            referrers: dict[str, str] = _referrers_of_missing(store, key, links)
+            message: str = str(exc)
+            if referrers:
+                # 削除した need なら、まだリンクしている need のリンクも直す必要があるので、知らせます。
+                message += (
+                    "。まだこの ID にリンクしている need があります（linked_from）。"
+                    "削除した need なら、それらのリンクも直す必要があります。"
+                )
+            not_found.append(_without_empty({
+                "id": key,
+                "message": message,
+                "linked_from": sorted(referrers),
+            }))
+            walks.append((key, _walk_from_missing(store, key, referrers, down_fields, depth)))
+            continue
+        found_id: str = str(need["id"])
+        if found_id in changed:
+            continue  # 大文字・小文字だけが違う形で、同じ need が 2 回渡されたとき
+        changed[found_id] = need
+        walks.append((found_id, _walk(store, found_id, down_fields, depth)))
+
+    impacted: list[dict[str, Any]] = _merge_walks(walks, exclude=set(changed))
+
+    result: dict[str, Any] = {"changed": [summarize(changed[k]) for k in sorted(changed)]}
+    if not_found:
+        result["not_found"] = not_found
+    result["total"] = len(impacted)
+    result["counts"] = dict(sorted(Counter(str(item.get("type", "")) for item in impacted).items()))
+    result["impacted"] = impacted
+    if code is not None:
+        # 削除した ID も入れます。消した要件をまだ参照しているコードは、直す必要があるからです。
+        related: list[str] = [*changed, *(item["id"] for item in not_found), *(i["id"] for i in impacted)]
+        result["code_files"] = code.files_for(related)
+    return result
+
+
+def _merge_walks(
+    walks: list[tuple[str, list[dict[str, Any]]]],
+    exclude: set[str],
+) -> list[dict[str, Any]]:
+    """変更した ID ごとにたどった結果を、1 つにまとめます。
+
+    同じ need に、いくつもの道でたどり着くことがあります（例：SWV_002 は SWR_001 と
+    SWR_003 の両方を検証しているので、SYS_001 からも SYS_002 からもたどり着きます）。
+    そのときは、いちばん近い（depth が小さい）道を残し、たどり着いた元の ID は
+    すべて reached_from に集めます。
+
+    Args:
+        walks: （変更した ID, そこから下流をたどった結果）の一覧です。
+        exclude: 結果に入れない ID です（変更した need 自身）。
+
+    Returns:
+        影響を受ける need の一覧です（近い順、同じ近さなら ID の順）。
+    """
+    nearest: dict[str, dict[str, Any]] = {}  # ID → いちばん近い道でたどり着いたときの記録
+    reached: dict[str, set[str]] = {}  # ID → たどり着いた元の、変更した ID
+    # 呼ぶたびに結果が変わらないように、変更した ID の順に処理します
+    # （同じ近さの道が 2 つあれば、ID が先のほうから来た道を残します）。
+    for root, found in sorted(walks, key=lambda walk: walk[0]):
+        for item in found:
+            target: str = str(item["id"])
+            if target in exclude:
+                continue
+            reached.setdefault(target, set()).add(root)
+            if target not in nearest or item["depth"] < nearest[target]["depth"]:
+                nearest[target] = item
+    merged: list[dict[str, Any]] = [
+        {**item, "reached_from": sorted(reached[str(item["id"])])} for item in nearest.values()
+    ]
+    return sorted(merged, key=lambda item: (item["depth"], item["id"]))
+
+
+def _referrers_of_missing(store: NeedsStore, missing_id: str, links: list[LinkType]) -> dict[str, str]:
+    """needs.json にない ID に、まだリンクしている need を探します。
+
+    削除した need を指したままのリンク（リンク切れ）を持つ need は、削除の影響を受けます。
+    ``ID.part`` のように need の一部分を指すリンクも、need 本体の ID で比べます。
+
+    Returns:
+        need の ID → そのリンクの名前（ID の順）です。
+    """
+    wanted: str = missing_id.casefold()
+    found: dict[str, str] = {}
+    for need_id in sorted(store.needs):
+        for link in links:
+            targets: list[Any] = store.needs[need_id].get(link.name) or []
+            if any(str(target).split(".", 1)[0].casefold() == wanted for target in targets):
+                found.setdefault(need_id, link.name)
+    return found
+
+
+def _walk_from_missing(
+    store: NeedsStore,
+    missing_id: str,
+    referrers: dict[str, str],
+    fields: list[tuple[str, str]],
+    max_depth: int,
+) -> list[dict[str, Any]]:
+    """needs.json にない ID から、下流をたどります。
+
+    その ID の need はもうないので、逆リンク（refines_back など）をたどることはできません。
+    そこで、まだその ID にリンクしている need を 1 段目とし、そこから先はふつうにたどります。
+    """
+    found: list[dict[str, Any]] = [
+        {**summarize(store.needs[need_id]), "via": via, "from": missing_id, "depth": 1}
+        for need_id, via in referrers.items()
+    ]
+    for need_id in referrers:
+        # 1 段目から先の段数は、1 つずつ足して、削除した ID から数えた段数に直します。
+        found.extend(
+            {**item, "depth": item["depth"] + 1}
+            for item in _walk(store, need_id, fields, max_depth - 1)
+        )
+    return found
+
+
+# -----------------------------------------------------------------------------
 # 全体の状況
 # -----------------------------------------------------------------------------
 
 def status_report(store: NeedsStore) -> dict[str, Any]:
     """プロジェクト全体の状況をまとめて返します。
 
-    ここで返すのは「数」です。どの need が規則に違反しているかを細かく調べる機能は、
-    別の issue（網羅の規則）で追加します。
+    ここで返すのは「数」です。どの need が規則を守れていないかは、check_rules（rules.py）で
+    細かく調べられます。
 
     Args:
         store: 読み込んだ needs.json です。
@@ -421,6 +606,151 @@ def status_report(store: NeedsStore) -> dict[str, Any]:
         "link_coverage": coverage,
         "dead_links": dead,
     })
+
+
+# -----------------------------------------------------------------------------
+# コードからの逆引き
+# -----------------------------------------------------------------------------
+
+def needs_in_code(store: NeedsStore, code: CodeIndex, path: str | None = None) -> dict[str, Any]:
+    """コードのタグ（``@satisfies`` など）と need の対応を返します。
+
+    path を指定すると、そのファイル（フォルダなら、その下のファイル）にあるタグごとに、
+    参照している need の要約を返します。いま直しているコードが、どの要件や設計を
+    満たすためのものかを確かめるときに使います。
+
+    path を省略すると、全体のまとめを返します。
+
+    Args:
+        store: 読み込んだ needs.json です。
+        code: コードのタグの索引です。
+        path: ファイルかフォルダのパスです（設定ファイルのあるフォルダからの相対パス）。
+
+    Returns:
+        path を指定したときは、``path``・``files``（当てはまったファイル）・``tags``
+        （タグごとの ``location``・``tag``・``needs``、書き間違いがあれば ``problems``）です。
+
+        path を省略したときは、次を含む辞書です。
+
+        - ``paths``・``files``・``tags``：読んだ場所と、ファイルの数・タグの数
+        - ``needs_with_code``：型ごとに、タグから参照されている need の数（タグの名前ごと）と、
+          その型の件数（``of``）
+        - ``problems``：タグの書き間違いの候補（needs.json にない ID、ID の形になっていない語など）
+        - ``missing_paths``：paths に書いたのに見つからなかったもの（あるときだけ）
+
+    Raises:
+        UnknownNameError: path が、読んだファイルのどれにも当てはまらないとき。
+    """
+    if path is None:
+        return _code_overview(store, code)
+    return _code_in_path(store, code, path)
+
+
+def _code_overview(store: NeedsStore, code: CodeIndex) -> dict[str, Any]:
+    """コードのタグの、全体のまとめを作ります。"""
+    # タグの名前ごとに、参照されている（needs.json にある）need の ID を集めます。
+    referenced: dict[str, set[str]] = {name: set() for name in code.config.tags}
+    for tag in code.tags:
+        referenced[tag.tag].update(need_id for need_id in tag.ids if need_id in store.needs)
+
+    type_counts: Counter[str] = Counter(str(n.get("type", "")) for n in store.needs.values())
+    needs_with_code: dict[str, dict[str, int]] = {}
+    for type_name, count in sorted(type_counts.items()):
+        per_tag: dict[str, int] = {
+            name: sum(1 for need_id in ids if store.needs[need_id].get("type") == type_name)
+            for name, ids in referenced.items()
+        }
+        needs_with_code[type_name] = {**per_tag, "of": count}
+
+    result: dict[str, Any] = {
+        "paths": list(code.config.paths),
+        "files": len(code.files),
+        "tags": len(code.tags),
+        "needs_with_code": needs_with_code,
+        "problems": [
+            {"location": tag.location, "problem": problem}
+            for tag in code.tags
+            for problem in _tag_problems(store, tag)
+        ],
+    }
+    if code.missing_paths:
+        result["missing_paths"] = list(code.missing_paths)
+    if code.truncated:
+        result["note"] = (
+            f"読むファイルが上限（{MAX_CODE_FILES} 件）に達したので、途中で止めました。"
+            "[code] の paths を、プロジェクトのコードのフォルダに絞ってください。"
+        )
+    elif not code.files:
+        result["note"] = (
+            "読むファイルが 1 つもありませんでした。[code] の paths と extensions を確かめてください。"
+        )
+    return result
+
+
+def _code_in_path(store: NeedsStore, code: CodeIndex, path: str) -> dict[str, Any]:
+    """指定したファイル（またはフォルダの下のファイル）のタグと、参照している need を返します。"""
+    wanted: str = _normalize_code_path(path, code.config.root)
+    everything: bool = wanted == "."
+    files: list[str] = [
+        file for file in code.files
+        if everything or file == wanted or file.startswith(wanted + "/")
+    ]
+    if not files:
+        close: list[str] = difflib.get_close_matches(wanted, list(code.files), n=3, cutoff=0.5)
+        hint: str = f"近い候補: {', '.join(close)}。" if close else ""
+        raise UnknownNameError(
+            f"「{path}」は、読んだコードのファイルにありません"
+            f"（[code] の paths: {', '.join(code.config.paths)}）。{hint}"
+        )
+
+    in_scope: set[str] = set(files)
+    tags: list[dict[str, Any]] = [
+        _without_empty({
+            "location": tag.location,
+            "tag": tag.tag,
+            # 同じ ID を 2 回書いていても、要約は 1 回だけにします（dict.fromkeys で重なりを除きます）。
+            "needs": [summarize(store.needs[i]) for i in dict.fromkeys(tag.ids) if i in store.needs],
+            "problems": _tag_problems(store, tag),
+        })
+        for tag in code.tags
+        if tag.path in in_scope
+    ]
+    result: dict[str, Any] = {"path": wanted, "files": files, "tags": tags}
+    if not tags:
+        result["note"] = "このパスのファイルには、タグがありません。"
+    return result
+
+
+def _normalize_code_path(path: str, root: Path) -> str:
+    """問い合わせのパスを、索引のパスと同じ形（root からの相対パスで、区切りは ``/``）にそろえます。
+
+    ``./src/``、``src\\a.c``（Windows の区切り）、絶対パスのどれで聞かれても探せるようにするためです。
+    """
+    text: str = path.strip().replace("\\", "/")
+    if Path(text).is_absolute():
+        with contextlib.suppress(ValueError):  # Windows でドライブが違うときは、そのまま探します
+            text = os.path.relpath(text, root)
+    # normpath は「./」や「//」、末尾の「/」を取り除きます（"" や "./" は "." になります）。
+    return Path(os.path.normpath(text or ".")).as_posix()
+
+
+def _tag_problems(store: NeedsStore, tag: CodeTag) -> list[str]:
+    """タグ 1 つの書き間違いの候補を、直し方が分かる文にして返します。"""
+    problems: list[str] = []
+    for need_id in tag.ids:
+        if need_id not in store.needs:
+            close: list[str] = difflib.get_close_matches(need_id, list(store.needs), n=1, cutoff=0.6)
+            hint: str = f"（近い ID: {close[0]}）" if close else ""
+            problems.append(f"needs.json にない ID です: {need_id}{hint}")
+    by_folded: dict[str, str] = {key.casefold(): key for key in store.needs}
+    for word in tag.malformed:
+        # 小文字で書いてしまったような書き間違いなら、正しい ID を添えます。
+        guess: str | None = by_folded.get(word.casefold())
+        hint = f"（{guess} のことかもしれません）" if guess else ""
+        problems.append(f"ID の形になっていません: {word}{hint}")
+    if not tag.ids and not tag.malformed:
+        problems.append(f"@{tag.tag} のあとに ID がありません")
+    return problems
 
 
 # -----------------------------------------------------------------------------

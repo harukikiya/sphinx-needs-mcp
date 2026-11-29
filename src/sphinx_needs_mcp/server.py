@@ -35,6 +35,7 @@ from mcp.types import ToolAnnotations
 from pydantic import Field
 
 from sphinx_needs_mcp import __version__, query, rules
+from sphinx_needs_mcp.code import CodeIndex, scan_code
 from sphinx_needs_mcp.config import DEFAULT_CONFIG, ConfigError, McpConfig, load_config
 from sphinx_needs_mcp.schema import SchemaError, UnknownNameError
 from sphinx_needs_mcp.store import DEFAULT_NEEDS_JSON, NeedsJsonError, NeedsStore, load_store
@@ -57,11 +58,15 @@ INSTRUCTIONS: str = (
     "sphinx-needs が出力した needs.json から、要件・設計・検証ケースなどの need を引きます。"
     "need の型やリンクの名前はプロジェクトごとに違うので、最初に describe_project で確かめてください。"
     "ID が分かっていれば get_need、分からなければ search_needs、"
-    "変更の影響範囲を調べるときは trace、全体の状況は status_report を使います。"
+    "1 つの need の上流・下流は trace、全体の状況は status_report を使います。"
+    "変更した（する）need の ID をまとめて impact に渡すと、見直しが必要な下流の need が重複なく分かります。"
     "設定ファイル（sphinx-needs-mcp.toml）に網羅の規則があれば、check_rules で"
     "規則を守れていない need とその理由が分かります。"
+    "設定ファイルに [code] があれば、get_need の結果にコードの場所が付き、"
+    "needs_in_code でコードのタグ（@satisfies など）から need を引けます。"
     "ツールはすべて読み取り専用です。原稿を直したあとは、ドキュメントをビルドし直してから"
     "問い合わせてください（古い needs.json のときは、結果に warning が付きます）。"
+    "コードのタグは、ビルドし直さなくても、すぐに結果に反映されます。"
 )
 
 #: ログの出力先の名前です。
@@ -78,7 +83,7 @@ def build_server(
     docs_dir: Path | None = None,
     config_path: Path | None = None,
 ) -> MCPServer:
-    """6 つのツールを登録した MCP サーバーを作ります。
+    """8 つのツールを登録した MCP サーバーを作ります。
 
     パスを引数で受け取るのは、テストのときに小さな fixture を読ませるためです。
 
@@ -87,7 +92,8 @@ def build_server(
         ubproject: ubproject.toml のパスです（なくてもかまいません）。
         docs_dir: 原稿のフォルダです。指定すると、原稿が needs.json より新しくないかを調べます。
         config_path: 設定ファイル（sphinx-needs-mcp.toml）のパスです。
-            ``None`` なら規則と注目するものはありません（check_rules はエラーを返します）。
+            ``None`` なら規則・注目するもの・コードの設定はありません
+            （check_rules と needs_in_code はエラーを返します）。
 
     Returns:
         ツールを登録したサーバーです。
@@ -104,6 +110,14 @@ def build_server(
         # 設定ファイルも呼ばれるたびに読み直します。規則を直したら、すぐに効くようにするためです。
         return load_config(config_path) if config_path is not None else None
 
+    def load_optional_code() -> CodeIndex | None:
+        # コードのタグも呼ばれるたびに読み直します。
+        # コードを直したら、すぐに結果に反映されるようにするためです。
+        config: McpConfig | None = load_optional_config()
+        if config is None or config.code is None:
+            return None
+        return scan_code(config.code)
+
     def run(func: Callable[[NeedsStore], dict[str, Any]]) -> dict[str, Any]:
         # どのツールも「読み込む → 問い合わせる → 鮮度の警告を添える」の流れは同じなので、
         # ここにまとめています。想定内の失敗は、AI に伝わるエラーに変えます。
@@ -118,12 +132,15 @@ def build_server(
         型やリンクの名前はプロジェクトごとに違います。
         search_needs や trace を使う前に、まずこれで名前を確かめてください。
         設定ファイルに網羅の規則があれば、その一覧（rules）も返します。
+        コードのタグを読む設定（[code]）があれば、読む場所とタグの名前（code）も返します。
         """
         def describe(store: NeedsStore) -> dict[str, Any]:
             result: dict[str, Any] = query.describe_project(store)
             config: McpConfig | None = load_optional_config()
             if config is not None and config.rules:
                 result["rules"] = rules.rule_list(config)
+            if config is not None and config.code is not None:
+                result["code"] = {"paths": list(config.code.paths), "tags": list(config.code.tags)}
             return result
 
         return run(describe)
@@ -136,9 +153,10 @@ def build_server(
 
         本文、プロジェクトのフィールド、出ているリンク（outgoing）と
         向かってくるリンク（incoming）、原稿の場所（source）を含みます。
+        設定ファイルに [code] があれば、この need を参照しているコードの場所（code）も含みます。
         ID が分からないときは search_needs を使ってください。
         """
-        return run(lambda store: query.get_need(store, need_id))
+        return run(lambda store: query.get_need(store, need_id, code=load_optional_code()))
 
     @server.tool(annotations=READ_ONLY)
     def search_needs(
@@ -191,11 +209,47 @@ def build_server(
     ) -> dict[str, Any]:
         """リンクをたどって、上流・下流の need を列挙します。
 
-        変更の影響範囲（このシステム要件を変えたら、どの要件と検証ケースに波及するか）は
+        1 つの need の影響範囲（このシステム要件を変えたら、どの要件と検証ケースに波及するか）は
         direction="down"、要件の出どころを確かめるときは "up" を使います。
+        いくつもの need の影響範囲をまとめて知りたいときは、impact を使ってください。
         """
         return run(lambda store: query.trace(
             store, need_id, direction=direction, link_types=link_types, max_depth=max_depth,
+        ))
+
+    @server.tool(annotations=READ_ONLY)
+    def impact(
+        need_ids: Annotated[
+            list[str],
+            Field(
+                description='変更した（する）need の ID の一覧（例：["SYS_001", "SWR_003"]）。'
+                "削除した need の ID も渡せます",
+                min_length=1,
+                max_length=query.MAX_LIMIT,
+            ),
+        ],
+        link_types: Annotated[
+            list[str] | None,
+            Field(description="たどるリンクの名前。省略するとすべてのリンクをたどります"),
+        ] = None,
+        max_depth: Annotated[
+            int,
+            Field(
+                description="たどる段数の上限（1〜10）。既定の 10 で最後までたどります",
+                ge=1,
+                le=query.MAX_DEPTH,
+            ),
+        ] = query.MAX_DEPTH,
+    ) -> dict[str, Any]:
+        """変更した need の ID をまとめて受け取り、影響を受ける下流の need を重複なく返します。
+
+        PR のレビューや変更の計画で、「この変更で、どの要件・設計・検証ケースを見直すべきか」を
+        調べるときに使います。結果の reached_from で、どの変更から影響を受けるかが分かります。
+        削除した need の ID なら、まだその ID にリンクしている need を返します。
+        設定ファイルに [code] があれば、関係するコードのファイル（code_files）も返します。
+        """
+        return run(lambda store: query.impact(
+            store, need_ids, link_types=link_types, max_depth=max_depth, code=load_optional_code(),
         ))
 
     @server.tool(annotations=READ_ONLY)
@@ -243,6 +297,35 @@ def build_server(
             return rules.check_rules(store, config, rule_id=rule_id, limit=limit)
 
         return run(check)
+
+    @server.tool(annotations=READ_ONLY)
+    def needs_in_code(
+        path: Annotated[
+            str | None,
+            Field(
+                description="ファイルかフォルダのパス（例：src/temp_sensor.c）。"
+                "設定ファイルのあるフォルダからの相対パスです。省略すると全体のまとめを返します",
+            ),
+        ] = None,
+    ) -> dict[str, Any]:
+        """コードのタグ（@satisfies など）と need の対応を返します。
+
+        path を指定すると、そのファイルのタグごとに、参照している need（ID・型・タイトル・ステータス）を
+        返します。コードを直す前に、そのコードがどの要件や設計を満たすためのものかを確かめるときに使います。
+        path を省略すると、型ごとにコードから参照されている need の数と、タグの書き間違いの候補を返します。
+        need の側からコードの場所を知りたいときは、get_need の code を見てください。
+        """
+        def find(store: NeedsStore) -> dict[str, Any]:
+            config: McpConfig | None = load_optional_config()
+            if config is None or config.code is None:
+                raise ConfigError(
+                    "コードのタグを読む設定（[code]）がありません。"
+                    f"設定ファイル（{DEFAULT_CONFIG}）に [code] を書いてください"
+                    "（書き方は README の「コードからの逆引き」にあります）。"
+                )
+            return query.needs_in_code(store, scan_code(config.code), path=path)
+
+        return run(find)
 
     return server
 

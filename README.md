@@ -12,11 +12,13 @@ AI エージェント（Claude Code など）から取得・検索・トレー�
 | ツール | できること |
 | --- | --- |
 | `describe_project` | プロジェクトにどんな need の型・リンク・フィールドがあるかを返します。最初にこれを呼びます |
-| `get_need` | need 1 件の詳細（本文、フィールド、出ているリンクと向かってくるリンク、原稿の場所）を返します |
+| `get_need` | need 1 件の詳細（本文、フィールド、出ているリンクと向かってくるリンク、原稿の場所）を返します。設定ファイルに `[code]` があれば、その need を参照しているコードの場所も返します |
 | `search_needs` | 型・ステータス・フィールドの値・文字で絞り込んだ一覧を返します |
 | `trace` | リンクをたどって、上流（リンクの先）と下流（リンクの元）の need を返します |
+| `impact` | 変更した need の ID をまとめて受け取り、影響を受ける下流の need と、関係するコードのファイルを重複なく返します（[変更の影響範囲](#変更の影響範囲impact)） |
 | `status_report` | 型ごと・ステータスごとの件数と、リンクの張られ具合を返します。設定ファイルの `[watch]` に書いたもの（TBD の一覧など）も足します |
 | `check_rules` | 設定ファイルに書いた網羅の規則を調べ、守れていない need と理由を返します（[網羅の規則](#網羅の規則check_rules)） |
+| `needs_in_code` | コードのタグ（`@satisfies SWR_001` など）と need の対応を返します（[コードからの逆引き](#コードからの逆引きneeds_in_code)） |
 
 need の型やリンクの名前はコードに決め打ちしていません。`needs.json` に入っているスキーマ
 （`needs_schema`）から読み取るので、どのプロジェクトでもそのまま使えます。
@@ -71,7 +73,7 @@ claude mcp add needs -- uvx --from git+https://github.com/harukikiya/sphinx-need
 | `--needs-json` | 読み込む `needs.json` | `_build/html/needs.json` |
 | `--ubproject` | `ubproject.toml`。列挙値やリンクの呼び名を補います | なし（なくても動きます） |
 | `--docs-dir` | 原稿のフォルダ。鮮度の確認と、原稿の場所の表示に使います | `ubproject.toml` のあるフォルダ |
-| `--config` | 網羅の規則などを書いた設定ファイル | 起動したフォルダの `sphinx-needs-mcp.toml`（あれば） |
+| `--config` | 網羅の規則・注目するもの・コードのタグの読み方を書いた設定ファイル | 起動したフォルダの `sphinx-needs-mcp.toml`（あれば） |
 
 パスは、サーバーを起動したフォルダ（ふつうはリポジトリのルート）からの相対パスで書けます。
 設定ファイルをリポジトリのルートに `sphinx-needs-mcp.toml` という名前で置けば、`--config` は要りません。
@@ -101,6 +103,50 @@ claude mcp add needs -- uvx --from git+https://github.com/harukikiya/sphinx-need
 - `links.outgoing` は、この need から出ているリンクです（SWR_001 は SYS_001 を refines している）
 - `links.incoming` は、この need に向かってくるリンクです（SWV_001 と SWV_002 が SWR_001 を verifies している）
 - 値が空のフィールドは省きます
+- 設定ファイルに `[code]` があれば、コードの場所（`code`）も付きます（[コードからの逆引き](#コードからの逆引きneeds_in_code)）
+
+## 変更の影響範囲（impact）
+
+変更した（これから変更する）need の ID をまとめて渡すと、影響を受ける下流の need を、重複なく返します。
+PR のレビューで「この変更で、どの要件・設計・検証ケースを見直すべきか」を調べるときに使います。
+`trace` を ID ごとに呼んで、結果を手でまとめる代わりになります。
+
+サンプルプロジェクトで `["SYS_001", "SYS_002"]` を渡したときの結果です
+（`impacted` の 6 件のうち 2 件、`code_files` の 5 件のうち 2 件だけを載せています）。
+
+```json
+{
+  "changed": [
+    {"id": "SYS_001", "type": "sysreq", "title": "温度を一定の周期で測る", "status": "approved"},
+    {"id": "SYS_002", "type": "sysreq", "title": "温度を CAN で送る", "status": "approved"}
+  ],
+  "total": 6,
+  "counts": {"swreq": 4, "swverif": 2},
+  "impacted": [
+    {
+      "id": "SWR_003", "type": "swreq", "title": "温度を CAN フレームに詰める", "status": "draft",
+      "via": "refines", "from": "SYS_002", "depth": 1, "reached_from": ["SYS_002"]
+    },
+    {
+      "id": "SWV_002", "type": "swverif", "title": "CAN フレームの中身を確かめる", "status": "draft",
+      "via": "verifies", "from": "SWR_001", "depth": 2, "reached_from": ["SYS_001", "SYS_002"]
+    }
+  ],
+  "code_files": [
+    {"path": "src/can_frame.c", "needs": ["SWR_001", "SWR_003"]},
+    {"path": "src/old_protocol.c", "needs": ["SWR_004"]}
+  ]
+}
+```
+
+- `depth`・`via`・`from` は `trace` と同じ意味です（何段目か、たどったリンク、1 つ手前の need）
+- `reached_from` は、変更した ID のうち、どれからたどり着いたかです。
+  SWV_002 は SWR_001 と SWR_003 の両方を検証しているので、SYS_001 からも SYS_002 からも届きます
+- 同じ need に、いくつもの道で届くときは、いちばん近い道を残します。変更した need 自身は `impacted` に入れません
+- 削除した need の ID も渡せます。`needs.json` にはもうないので `not_found` に入り、
+  まだその ID にリンクしている need（リンク切れ）を、影響を受けるものとして集めます
+- 影響を見落とさないように、既定では上限の 10 段までたどります。`link_types` と `max_depth` で絞れます
+- `code_files` は、設定ファイルに `[code]` があるときだけ付きます。削除した ID をまだ参照しているコードも入ります
 
 ## 網羅の規則（check_rules）
 
@@ -154,6 +200,7 @@ field = "environment"
 | `outgoing = "refines"` | そのリンクで、ほかの need を参照していること |
 | `field = "rationale"` | そのフィールドに値が入っていること |
 | `field = "tbd_items", empty = true` | そのフィールドが空であること |
+| `code = "satisfies"` | コードのそのタグ（`@satisfies`）から参照されていること（[`[code]`](#コードからの逆引きneeds_in_code) が必要です） |
 
 `incoming` と `outgoing` には、次を足せます。
 
@@ -161,6 +208,18 @@ field = "environment"
 - `linked_type = "swverif"`：相手の need の型を限る（違う型からのリンクは数えません）
 
 リンク先が存在しないリンク（dead link）は、つながっているとは数えません。
+
+`code` には `min`（最低限必要なタグの数。既定は 1）を足せます。同じ ID を関数の宣言（`.h`）と
+定義（`.c`）の両方に書いていれば、2 と数えます。rp2040-temp-monitor の `metadata_lint.py` の XR01
+（どのコードからも参照されていない要件）は、この条件で書けます。
+
+```toml
+[[rules]]
+id = "approved-swreq-is-implemented"
+description = "承認済みのソフトウェア要件は、コードの @satisfies から参照されていること"
+select = { type = "swreq", status = "approved" }
+require = { code = "satisfies" }
+```
 
 ### 結果の例
 
@@ -197,11 +256,119 @@ field = "environment"
 rp2040-temp-monitor の `status_report` にあった集計（検証ケースのない SWR、TBD の一覧、検証環境ごとの件数）を
 この形で書き直した例が、`tests/fixtures/sample_project/sphinx-needs-mcp.toml` にあります。
 
+## コードからの逆引き（needs_in_code）
+
+コードのコメントに書いた「このコードは、どの need を満たすためのものか」という印（トレースタグ）を読みます。
+
+```c
+/**
+ * @brief 温度センサーから、温度の生値を読みます。
+ * @satisfies SWR_001
+ */
+int32_t temp_sensor_read_raw(void);
+```
+
+設定ファイルに `[code]` を書くと、次のことができるようになります。
+
+- `get_need` の結果に、その need を参照しているコードの場所（`code`）が付きます
+- `needs_in_code` で、ファイルごとに「どの need を満たすためのコードか」を引けます
+- `impact` の結果に、関係するコードのファイル（`code_files`）が付きます
+- 網羅の規則で、「コードのタグから参照されていること」（`require = { code = "satisfies" }`）を確かめられます
+
+### [code] の書き方
+
+```toml
+[code]
+paths = ["src", "test/unit"]            # 読むフォルダやファイル（必ず書きます）
+extensions = [".c", ".h"]               # 読む拡張子（省略すると .c と .h）
+tags = ["satisfies", "verifies"]        # 読むタグの名前（省略すると satisfies だけ）
+id_pattern = "[A-Z][A-Z0-9_]*_[0-9]+"   # ID の形（正規表現。省略すると、この形）
+```
+
+- `paths` は、設定ファイルのあるフォルダからの相対パスです。結果に出るファイルのパスも、同じフォルダからの相対パスです
+- `.` で始まるフォルダ（`.git` など）の中は読みません。`paths` に書いたものが見つからなくてもエラーにはせず、
+  `needs_in_code` の `missing_paths` で知らせます（まだフォルダを作っていない段階もあるためです）
+- `tags` に名前を並べると、タグの名前ごとに分けて数えます（例：製品のコードは `@satisfies`、テストのコードは `@verifies`）
+- sphinx-needs が自動で付ける ID（`R_F4722` など）を使っているときは、`id_pattern = "[A-Z0-9_]{5,}"` のように変えてください
+- タグは、ツールが呼ばれるたびにコードから読みます。ドキュメントをビルドし直さなくても、すぐに反映されます
+
+### タグの書き方
+
+| 書き方 | 読み取る ID |
+| --- | --- |
+| `@satisfies SWR_001` | SWR_001 |
+| `\satisfies SWR_001`（Doxygen の `\` の形） | SWR_001 |
+| `@satisfies SWR_001, SWR_002` | SWR_001 と SWR_002 |
+| `@satisfies SWR_001 SWR_002 の初期化` | SWR_001 と SWR_002（ID の形でない語から先は、説明とみなします） |
+| `@satisfies{SWR_001}`、`@satisfies {SWR_001, SWR_002}` | 中かっこの中の ID |
+
+- タグは 1 行に書きます。rp2040-temp-monitor の `metadata_lint.py` と同じ書き方（`@satisfies SWR_001` と
+  `@satisfies{SWR_001}`）は、そのまま読めます
+- タグのすぐあとの語と、`,` のあとの語が ID の形でなければ（`swr_001`、`SWR-001` など）、書き間違いの候補として知らせます
+- 文の中で名前を挙げただけのもの（「タグ（@satisfies）を使う」など）は、タグとして読みません。
+  タグとして読むのは、行の始め・空白・コメントの記号（`/ * ! < # ; -`）のすぐあとに書かれ、
+  うしろに空白か `{` が続く（または行が終わる）ものだけです
+
+### 結果の例
+
+`needs_in_code` を `path` なしで呼ぶと、全体のまとめを返します（サンプルプロジェクトより）。
+
+```json
+{
+  "paths": ["src", "unittest"],
+  "files": 5,
+  "tags": 8,
+  "needs_with_code": {
+    "swreq": {"satisfies": 3, "verifies": 1, "of": 4},
+    "swverif": {"satisfies": 0, "verifies": 0, "of": 2},
+    "sysreq": {"satisfies": 0, "verifies": 0, "of": 3}
+  },
+  "problems": [
+    {"location": "src/old_protocol.c:17", "problem": "needs.json にない ID です: SWR_999"},
+    {"location": "src/old_protocol.c:18", "problem": "ID の形になっていません: swr_003（SWR_003 のことかもしれません）"},
+    {"location": "src/old_protocol.c:19", "problem": "@satisfies のあとに ID がありません"}
+  ]
+}
+```
+
+- `needs_with_code` は、型ごとに「タグから参照されている need の数」（タグの名前ごと）と、その型の件数（`of`）です
+- `problems` は、タグの書き間違いの候補です。rp2040-temp-monitor の `metadata_lint.py` の SRC01
+  （タグの ID が needs.json にあるか）にあたります
+
+`path` にファイルを指定すると（例：`"src/can_frame.c"`）、そのファイルのタグごとに、参照している need の要約を返します。
+フォルダを指定すると、その下のファイルのタグをまとめて返します。
+
+```json
+{
+  "path": "src/can_frame.c",
+  "files": ["src/can_frame.c"],
+  "tags": [
+    {
+      "location": "src/can_frame.c:13",
+      "tag": "satisfies",
+      "needs": [
+        {"id": "SWR_001", "type": "swreq", "title": "温度センサを読む", "status": "approved"},
+        {"id": "SWR_003", "type": "swreq", "title": "温度を CAN フレームに詰める", "status": "draft"}
+      ]
+    }
+  ]
+}
+```
+
+need の側からは、`get_need` の `code` で、タグの名前ごとの場所が分かります。
+
+```json
+"code": {
+  "satisfies": ["src/can_frame.c:13", "src/temp_sensor.c:11", "src/temp_sensor.h:14"],
+  "verifies": ["unittest/test_temp_sensor.c:12"]
+}
+```
+
 ## 設計の方針
 
 - **読み取り専用です。** 合否の判定は、これまでどおり Sphinx のビルド（`needs_warnings` と `-W`）に
   任せます。この MCP は、AI が調べるための道具にとどめます
-- **呼ばれるたびに `needs.json` と設定ファイルを読み直します。** ビルドし直した結果や、直した規則が、すぐに反映されます
+- **呼ばれるたびに `needs.json`・設定ファイル・コードを読み直します。** ビルドし直した結果や、直した規則やコードが、すぐに反映されます
 - **名前を間違えたら、候補を添えてエラーにします。** 「0 件」とだけ返すと、間違いに気づきにくいためです
 
 ## 開発
@@ -217,6 +384,7 @@ uv run ruff check          # lint
 テスト用の `needs.json`（`tests/fixtures/needs-sphinx-needs-*.json`）は、手で書かずに、
 小さなサンプルプロジェクト（`tests/fixtures/sample_project/`）を本物の sphinx-needs でビルドして作ります。
 作り直し方は `scripts/make_fixtures.py` の先頭に書いてあります。
+サンプルプロジェクトには、コードのタグを確かめるための小さな C のファイル（`src/` と `unittest/`）もあります。
 
 ## ライセンス
 

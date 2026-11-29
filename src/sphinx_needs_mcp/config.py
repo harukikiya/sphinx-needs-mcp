@@ -1,6 +1,6 @@
 """設定ファイル（sphinx-needs-mcp.toml）を読み込むモジュールです。
 
-設定ファイルには、2 種類のことを書きます。
+設定ファイルには、3 種類のことを書きます。どれも書かなくてかまいません。
 
 1. **網羅の規則（[[rules]]）**
    「承認済みのソフトウェア要件は、検証ケースから参照されていること」のような決まりです。
@@ -8,6 +8,10 @@
 2. **注目するもの（[watch]）**
    値が入っていたら知らせてほしいフィールド（TBD など）や、件数の内訳を出したいフィールドです。
    status_report ツールの結果に足されます。
+3. **コードのタグ（[code]）**
+   コードのコメントに書いた ``@satisfies SWR_001`` のような印（トレースタグ）を読むための設定です。
+   どのフォルダのどのファイルを読むか、どの名前のタグを読むかを書きます。
+   get_need・impact・needs_in_code ツールと、規則の ``code`` の条件で使います。
 
 書き方の例::
 
@@ -24,6 +28,9 @@
     type = "swverif"
     field = "environment"
 
+    [code]
+    paths = ["src"]
+
 なぜ needs_warnings（conf.py）をそのまま読まないのか
 ------------------------------------------------------
 sphinx-needs の needs_warnings は、Python の式（フィルタ文字列）や関数で書きます。
@@ -39,6 +46,7 @@ from __future__ import annotations
 
 import dataclasses
 import difflib
+import re
 import tomllib
 from collections.abc import Iterable, Mapping
 from pathlib import Path
@@ -46,6 +54,21 @@ from typing import Any, Literal
 
 #: 設定ファイルの既定の名前です。サーバーを起動したフォルダにこの名前のファイルがあれば読みます。
 DEFAULT_CONFIG: Path = Path("sphinx-needs-mcp.toml")
+
+#: [code] で extensions を省略したときに読むファイルの拡張子です（C のソースとヘッダー）。
+DEFAULT_CODE_EXTENSIONS: tuple[str, ...] = (".c", ".h")
+
+#: [code] で tags を省略したときに読むタグの名前です（コメントには ``@satisfies`` と書きます）。
+DEFAULT_CODE_TAGS: tuple[str, ...] = ("satisfies",)
+
+#: [code] で id_pattern を省略したときの「ID の形」です（正規表現で書いています）。
+#: 「大文字で始まり、最後が _ と数字」の形（SWR_001、SWE_REQ_12 など）に当てはまります。
+#: rp2040-temp-monitor の metadata_lint.py の形（``[A-Z][A-Z0-9]*_[0-9]+``）を、
+#: 途中に _ が入る ID も読めるように少し広げたものです。
+DEFAULT_ID_PATTERN: str = r"[A-Z][A-Z0-9_]*_[0-9]+"
+
+#: タグの名前として使える形です（Doxygen の命令の名前と同じく、英字・数字・_ だけ）。
+_TAG_NAME_RE: re.Pattern[str] = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 # -----------------------------------------------------------------------------
@@ -103,8 +126,24 @@ class FieldRequirement:
     empty: bool = False
 
 
-#: 条件はリンクの条件か、フィールドの条件のどちらかです。
-Requirement = LinkRequirement | FieldRequirement
+@dataclasses.dataclass(frozen=True)
+class CodeRequirement:
+    """「コードのタグから何か所以上参照されていること」という条件です。
+
+    たとえば「承認済みのソフトウェア要件は、コードの ``@satisfies`` で参照されていること」
+    （＝実装されていること）を確かめるときに使います。
+
+    Attributes:
+        tag: 数えるタグの名前です（例：``"satisfies"``）。[code] の tags にある名前だけを使えます。
+        min_count: 最低限必要な、タグの数（コードの場所の数）です（1 以上）。
+    """
+
+    tag: str
+    min_count: int = 1
+
+
+#: 条件は、リンクの条件・フィールドの条件・コードの条件のどれか 1 つです。
+Requirement = LinkRequirement | FieldRequirement | CodeRequirement
 
 
 @dataclasses.dataclass(frozen=True)
@@ -138,6 +177,27 @@ class Breakdown:
 
 
 @dataclasses.dataclass(frozen=True)
+class CodeConfig:
+    """コードのタグを読むための設定（[code]）です。
+
+    Attributes:
+        root: paths の起点になるフォルダです（設定ファイルのあるフォルダ）。
+            結果に出すファイルのパスも、このフォルダからの相対パスになります。
+        paths: 読むフォルダやファイルです（root からの相対パス）。フォルダなら、その下を全部読みます。
+        extensions: 読むファイルの拡張子です（小文字にそろえ、``.`` から始めます）。
+            paths にファイルを直接書いたときは、拡張子にかかわらず読みます。
+        tags: 読むタグの名前です（``@`` や ``\\`` は付けません）。
+        id_pattern: ID の形を表す正規表現です。タグのあとの語が ID かどうかを見分けるのに使います。
+    """
+
+    root: Path
+    paths: tuple[str, ...]
+    extensions: tuple[str, ...] = DEFAULT_CODE_EXTENSIONS
+    tags: tuple[str, ...] = DEFAULT_CODE_TAGS
+    id_pattern: str = DEFAULT_ID_PATTERN
+
+
+@dataclasses.dataclass(frozen=True)
 class McpConfig:
     """設定ファイル全体です。
 
@@ -146,12 +206,14 @@ class McpConfig:
         rules: 網羅の規則の一覧です（ファイルに書いた順）。
         watch_fields: 値が入っていたら一覧に出すフィールドです。
         breakdowns: 件数の内訳を出す指定の一覧です。
+        code: コードのタグを読むための設定です。[code] を書いていなければ ``None`` です。
     """
 
     path: Path
     rules: tuple[Rule, ...] = ()
     watch_fields: tuple[str, ...] = ()
     breakdowns: tuple[Breakdown, ...] = ()
+    code: CodeConfig | None = None
 
 
 class ConfigError(ValueError):
@@ -187,7 +249,7 @@ def load_config(path: Path) -> McpConfig:
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path} を TOML として読めませんでした: {exc}") from exc
 
-    _check_keys(data, {"rules", "watch"}, "設定ファイル")
+    _check_keys(data, {"rules", "watch", "code"}, "設定ファイル")
 
     raw_rules: Any = data.get("rules", [])
     if not isinstance(raw_rules, list):
@@ -198,7 +260,15 @@ def load_config(path: Path) -> McpConfig:
     _check_unique_ids(rules)
 
     watch_fields, breakdowns = _parse_watch(data.get("watch", {}))
-    return McpConfig(path=path, rules=rules, watch_fields=watch_fields, breakdowns=breakdowns)
+
+    # paths は「設定ファイルのあるフォルダ」から数えます。設定ファイルはふつうリポジトリの
+    # ルートに置くので、paths = ["src"] と書けば、リポジトリの src フォルダを指せます。
+    code: CodeConfig | None = _parse_code(data["code"], path.parent) if "code" in data else None
+    _check_code_rules(rules, code)
+
+    return McpConfig(
+        path=path, rules=rules, watch_fields=watch_fields, breakdowns=breakdowns, code=code,
+    )
 
 
 def _parse_rule(raw: Any, index: int) -> Rule:
@@ -251,38 +321,48 @@ def _parse_select(raw: Any, where: str) -> Selector:
 def _parse_require(raw: Any, where: str) -> Requirement:
     """require（選んだ need が満たすべき条件）を読みます。
 
-    条件は次の 3 つのうち、どれか 1 つだけを書きます。
+    条件は次の 4 つのうち、どれか 1 つだけを書きます。
 
     - ``incoming = "<リンク名>"``：そのリンクで、ほかの need から参照されていること
     - ``outgoing = "<リンク名>"``：そのリンクで、ほかの need を参照していること
     - ``field = "<フィールド名>"``：そのフィールドに値が入っていること（``empty = true`` なら空であること）
+    - ``code = "<タグの名前>"``：コードのそのタグ（例：``@satisfies``）から参照されていること
 
-    リンクの条件には ``min``（最低本数）と ``linked_type``（相手の型）を足せます。
+    リンクの条件には ``min``（最低本数）と ``linked_type``（相手の型）を、
+    コードの条件には ``min``（最低限必要なタグの数）を足せます。
     """
     if not isinstance(raw, dict):
         raise ConfigError(f"{where}: 表（キーと値の組）で書いてください。")
-    _check_keys(raw, {"incoming", "outgoing", "field", "min", "linked_type", "empty"}, where)
+    _check_keys(raw, {"incoming", "outgoing", "field", "code", "min", "linked_type", "empty"}, where)
 
-    kinds: list[str] = [kind for kind in ("incoming", "outgoing", "field") if kind in raw]
+    kinds: list[str] = [kind for kind in ("incoming", "outgoing", "field", "code") if kind in raw]
     if len(kinds) != 1:
-        raise ConfigError(f"{where}: incoming・outgoing・field のどれか 1 つだけを書いてください。")
+        raise ConfigError(f"{where}: incoming・outgoing・field・code のどれか 1 つだけを書いてください。")
     kind: str = kinds[0]
 
+    # ほかの種類の条件のためのキーを書いても意味がないので、黙って無視せず、誤りとして知らせます。
+    if "linked_type" in raw and kind not in ("incoming", "outgoing"):
+        raise ConfigError(f"{where}: linked_type は incoming・outgoing と一緒に使います。")
+    if "empty" in raw and kind != "field":
+        raise ConfigError(f"{where}: empty は field と一緒に使います。")
+
     if kind == "field":
-        # フィールドの条件に、リンク用の min や linked_type を書いても意味がないので、誤りとして知らせます。
-        if "min" in raw or "linked_type" in raw:
-            raise ConfigError(f"{where}: min と linked_type は incoming・outgoing と一緒に使います。")
+        if "min" in raw:
+            raise ConfigError(f"{where}: min は incoming・outgoing・code と一緒に使います。")
         empty: Any = raw.get("empty", False)
         if not isinstance(empty, bool):
             raise ConfigError(f"{where}.empty: true か false で書いてください。")
         return FieldRequirement(field=_name(raw["field"], f"{where}.field"), empty=empty)
 
-    if "empty" in raw:
-        raise ConfigError(f"{where}: empty は field と一緒に使います。")
     min_count: Any = raw.get("min", 1)
     # True や False も Python では整数の仲間なので、type で bool を除いて確かめます。
     if type(min_count) is not int or min_count < 1:
         raise ConfigError(f"{where}.min: 1 以上の整数で書いてください。")
+
+    if kind == "code":
+        # タグの名前が [code] の tags にあるかは、[code] を読んだあと（_check_code_rules）で確かめます。
+        return CodeRequirement(tag=_tag_name(raw["code"], f"{where}.code"), min_count=min_count)
+
     direction: Literal["incoming", "outgoing"] = "incoming" if kind == "incoming" else "outgoing"
     return LinkRequirement(
         direction=direction,
@@ -316,6 +396,77 @@ def _parse_watch(raw: Any) -> tuple[tuple[str, ...], tuple[Breakdown, ...]]:
             field=_name(item["field"], f"{where}.field"),
         ))
     return fields, tuple(breakdowns)
+
+
+def _parse_code(raw: Any, root: Path) -> CodeConfig:
+    """[code]（コードのタグを読むための設定）を読みます。
+
+    書き方の例::
+
+        [code]
+        paths = ["src", "test/unit"]       # 読むフォルダやファイル（必ず書きます）
+        extensions = [".c", ".h"]          # 読む拡張子（省略すると .c と .h）
+        tags = ["satisfies"]               # 読むタグの名前（省略すると satisfies）
+        id_pattern = "[A-Z][A-Z0-9_]*_[0-9]+"   # ID の形（省略すると、この形）
+
+    Args:
+        raw: [code] の表です。
+        root: paths の起点にするフォルダ（設定ファイルのあるフォルダ）です。
+    """
+    if not isinstance(raw, dict):
+        raise ConfigError("code は [code] の表として書いてください。")
+    _check_keys(raw, {"paths", "extensions", "tags", "id_pattern"}, "code")
+
+    if "paths" not in raw:
+        raise ConfigError('code: paths（読むフォルダやファイル）を書いてください。例：paths = ["src"]')
+    paths: tuple[str, ...] = _strings(raw["paths"], "code.paths")
+    if not paths or any(not item.strip() for item in paths):
+        raise ConfigError('code.paths: 空でないパスを 1 つ以上書いてください。例：paths = ["src"]')
+
+    # dict.fromkeys は「重なりを除き、書いた順は保つ」ために使っています
+    # （".c" と "c" のように、そろえると同じになるものを 2 回数えないためです）。
+    extensions: tuple[str, ...] = tuple(dict.fromkeys(
+        _extension(item, "code.extensions")
+        for item in _strings(raw.get("extensions", DEFAULT_CODE_EXTENSIONS), "code.extensions")
+    ))
+    tags: tuple[str, ...] = tuple(dict.fromkeys(
+        _tag_name(item, "code.tags")
+        for item in _strings(raw.get("tags", DEFAULT_CODE_TAGS), "code.tags")
+    ))
+    if not extensions:
+        raise ConfigError('code.extensions: 拡張子を 1 つ以上書いてください。例：extensions = [".c", ".h"]')
+    if not tags:
+        raise ConfigError('code.tags: タグの名前を 1 つ以上書いてください。例：tags = ["satisfies"]')
+
+    return CodeConfig(
+        root=root,
+        paths=paths,
+        extensions=extensions,
+        tags=tags,
+        id_pattern=_id_pattern(raw.get("id_pattern", DEFAULT_ID_PATTERN)),
+    )
+
+
+def _check_code_rules(rules: Iterable[Rule], code: CodeConfig | None) -> None:
+    """コードの条件（require の code）を使う規則が、[code] と食い違っていないかを確かめます。
+
+    [code] がないと、どのファイルを読めばよいか分からず、規則を調べられません。
+    また、tags にないタグの名前を書くと「どのコードからも参照されていない」という
+    間違った結果になってしまうので、ここで先に知らせます。
+    """
+    for index, rule in enumerate(rules, start=1):
+        if not isinstance(rule.require, CodeRequirement):
+            continue
+        where: str = f'rules[{index}]（id = "{rule.id}"）.require.code'
+        if code is None:
+            raise ConfigError(
+                f"{where}: コードの条件を使うには、読むフォルダなどを書いた [code] も必要です。"
+            )
+        if rule.require.tag not in code.tags:
+            raise ConfigError(
+                f"{where}: タグ「{rule.require.tag}」は [code] の tags にありません。"
+                f"使えるもの: {', '.join(code.tags)}。"
+            )
 
 
 # -----------------------------------------------------------------------------
@@ -354,6 +505,55 @@ def _name(value: Any, where: str) -> str:
     """空でない文字列 1 つ（リンク名やフィールド名）を受け取ります。"""
     if not isinstance(value, str) or not value.strip():
         raise ConfigError(f"{where}: 名前を文字列で書いてください。")
+    return value
+
+
+def _tag_name(value: Any, where: str) -> str:
+    """タグの名前を受け取り、先頭の ``@`` や ``\\`` を外してそろえます。
+
+    コメントには ``@satisfies`` と書くので、設定にも ``"@satisfies"`` と書きたくなります。
+    どちらで書いても同じ意味になるように、ここで ``satisfies`` にそろえます。
+    """
+    name: str = _name(value, where).strip().lstrip("@\\")
+    if not _TAG_NAME_RE.fullmatch(name):
+        raise ConfigError(
+            f"{where}: タグの名前「{value}」には、英字・数字・_ だけを使ってください（例：satisfies）。"
+        )
+    return name
+
+
+def _extension(value: str, where: str) -> str:
+    """拡張子を ``.c`` のような形（小文字で、``.`` から始まる形）にそろえます。
+
+    ``"c"`` と書いても ``".C"`` と書いても、同じ ``.c`` として扱います。
+    """
+    text: str = value.strip().lower()
+    if not text.startswith("."):
+        text = "." + text
+    if len(text) < 2 or "/" in text or "\\" in text:
+        raise ConfigError(f'{where}: 拡張子「{value}」の書き方を確かめてください（例：".c"）。')
+    return text
+
+
+def _id_pattern(value: Any) -> str:
+    """ID の形（正規表現）を受け取り、使える形かを確かめます。
+
+    正規表現とは、文字の並びの形を表す書き方です（例：``[0-9]+`` は「数字が 1 文字以上」）。
+    Python の式とは違い、文字の形を表すだけなので、設定ファイルに書いても何かが実行される
+    （eval される）ことはありません。
+    """
+    if not isinstance(value, str) or not value:
+        raise ConfigError("code.id_pattern: ID の形を、正規表現の文字列で書いてください。")
+    try:
+        pattern: re.Pattern[str] = re.compile(value)
+    except re.error as exc:
+        raise ConfigError(f"code.id_pattern: 正規表現として読めませんでした（{exc}）。") from exc
+    if pattern.fullmatch(""):
+        # 空の文字に当てはまると、どんな語も「ID の形」になってしまいます。
+        raise ConfigError(
+            "code.id_pattern: 空の文字にも当てはまってしまいます。ID の形にだけ当てはまるようにしてください"
+            "（例：[A-Z][A-Z0-9_]*_[0-9]+）。"
+        )
     return value
 
 

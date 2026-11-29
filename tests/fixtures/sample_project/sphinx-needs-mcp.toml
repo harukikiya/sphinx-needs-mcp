@@ -3,6 +3,7 @@
 # rp2040-temp-monitor の status_report にあった、プロジェクト固有の集計
 # （検証ケースのない SWR、TBD の一覧、検証環境ごとの件数）を、
 # 規則と [watch] で書き直したものです。test_rules.py で、同じ結果が出ることを確かめています。
+# [code] は、同じフォルダの src と unittest にあるサンプルのコードを読むための設定です。
 
 # -- 網羅の規則 -------------------------------------------------------------------
 
@@ -41,6 +42,13 @@ type = "swverif"
 [rules.require]
 field = "environment"
 
+# コードの条件です。タグの名前は、下の [code] の tags にあるものを使います。
+[[rules]]
+id = "approved-swreq-is-implemented"
+description = "承認済みのソフトウェア要件は、コードの @satisfies から参照されていること"
+select = { type = "swreq", status = "approved" }
+require = { code = "satisfies" }
+
 # -- 注目するもの（status_report に足されます） ----------------------------------------
 
 [watch]
@@ -51,3 +59,13 @@ fields = ["tbd_items", "open_params"]
 [[watch.breakdowns]]
 type = "swverif"
 field = "environment"
+
+# -- コードのタグ（get_need・impact・needs_in_code と、規則の code で使います） ----------
+
+[code]
+# 読むフォルダです。この設定ファイルのあるフォルダからの相対パスで書きます。
+paths = ["src", "unittest"]
+# 読むタグの名前です。製品のコードは @satisfies、テストのコードは @verifies で書いています。
+tags = ["satisfies", "verifies"]
+# extensions（読む拡張子）と id_pattern（ID の形）は書いていないので、既定の値
+# （.c と .h、[A-Z][A-Z0-9_]*_[0-9]+）になります。
