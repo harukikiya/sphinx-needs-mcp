@@ -9,13 +9,18 @@ from sphinx_needs_mcp.config import (
     DEFAULT_CODE_EXTENSIONS,
     DEFAULT_CODE_TAGS,
     DEFAULT_ID_PATTERN,
+    AnyOf,
     Breakdown,
     CodeConfig,
     CodeRequirement,
     ConfigError,
     FieldRequirement,
     LinkRequirement,
+    Matrix,
     McpConfig,
+    NeedAxis,
+    Selector,
+    ValueAxis,
     load_config,
 )
 
@@ -60,6 +65,14 @@ def test_sample_config_is_read(config: McpConfig) -> None:
         id_pattern=DEFAULT_ID_PATTERN,
     )
     assert config.code.root == SAMPLE_PROJECT
+    assert config.matrices == (Matrix(
+        id="swreq-x-environment",
+        description="ソフトウェア要件は、ホストと実機の両方で検証すること",
+        rows=NeedAxis(select=Selector(types=("swreq",), exclude_statuses=("obsolete",)), link="verifies"),
+        columns=ValueAxis(field="environment", values=("host", "target")),
+        cells=Selector(types=("swverif",)),
+        filled=None,
+    ),)
 
 
 def test_inline_and_split_tables_mean_the_same(tmp_path: Path) -> None:
@@ -127,9 +140,54 @@ def test_code_requirement_is_read(tmp_path: Path) -> None:
     assert config.rules[0].require == CodeRequirement(tag="satisfies", min_count=2)
 
 
+def test_any_of_is_read(tmp_path: Path) -> None:
+    """``{ any_of = [...] }`` は、「どれか 1 つを満たせばよい」条件になります。"""
+    config = load_config(write_config(tmp_path, (
+        '[[rules]]\nid = "verified-or-explained"\n'
+        'require = { any_of = [{ incoming = "verifies" }, { field = "rationale" }] }\n'
+    )))
+    assert config.rules[0].require == AnyOf(options=(
+        LinkRequirement(direction="incoming", link="verifies"),
+        FieldRequirement(field="rationale"),
+    ))
+
+
+def test_matrix_is_read(tmp_path: Path) -> None:
+    """行を need の集まり、列をフィールドの値にした観点マトリクスです。
+
+    列の値は、ubproject.toml の enum を使うので書いていません（values は空のまま）。
+    """
+    config = load_config(write_config(tmp_path, """
+[[matrices]]
+id = "interface-x-guideword"
+description = "インタフェース × ガイドワード"
+rows = { select = { type = "swif" }, link = "concerns" }
+columns = { field = "guideword" }
+cells = { type = "swvp" }
+filled = { any_of = [{ incoming = "verifies" }, { field = "rationale" }] }
+"""))
+    assert config.matrices == (Matrix(
+        id="interface-x-guideword",
+        description="インタフェース × ガイドワード",
+        rows=NeedAxis(select=Selector(types=("swif",)), link="concerns"),
+        columns=ValueAxis(field="guideword"),
+        cells=Selector(types=("swvp",)),
+        filled=AnyOf(options=(
+            LinkRequirement(direction="incoming", link="verifies"),
+            FieldRequirement(field="rationale"),
+        )),
+    ),)
+
+
 # -----------------------------------------------------------------------------
 # 書き間違いを、場所と直し方が分かるエラーにすること
 # -----------------------------------------------------------------------------
+
+#: 観点マトリクスのエラーを試すときの、正しく書いた 1 つ分です（ここから一部を書き換えて試します）。
+MATRIX: str = (
+    '[[matrices]]\nid = "m"\nrows = { select = { type = "swif" }, link = "concerns" }\n'
+    'columns = { field = "guideword" }\ncells = { type = "swvp" }\n'
+)
 
 @pytest.mark.parametrize(
     ("text", "expected"),
@@ -264,6 +322,99 @@ def test_code_requirement_is_read(tmp_path: Path) -> None:
             '[code]\npaths = ["src"]\nid_pattern = "[A-Z]*"\n',
             "code.id_pattern: 空の文字にも当てはまってしまいます",
             id="code-id-pattern-matches-empty",
+        ),
+        # -- any_of -----------------------------------------------------------------
+        pytest.param(
+            '[[rules]]\nid = "a"\nrequire = [{ incoming = "verifies" }, { field = "x" }]\n',
+            "{ any_of = [{ ... }, { ... }] } の形で書いてください",
+            id="require-as-bare-list",
+        ),
+        pytest.param(
+            '[[rules]]\nid = "a"\nrequire = { any_of = [{ field = "x" }], min = 2 }\n',
+            "「min」というキーは使えません。使えるキー: any_of",
+            id="any-of-with-other-key",
+        ),
+        pytest.param(
+            '[[rules]]\nid = "a"\nrequire = { any_of = [] }\n',
+            "require.any_of: 条件の表を 1 つ以上",
+            id="any-of-empty",
+        ),
+        pytest.param(
+            '[[rules]]\nid = "a"\nrequire = { any_of = [{ any_of = [{ field = "x" }] }] }\n',
+            "require.any_of[1]: any_of の中に any_of は書けません",
+            id="nested-any-of",
+        ),
+        pytest.param(
+            '[[rules]]\nid = "a"\n'
+            'require = { any_of = [{ field = "x" }, { incoming = "v", field = "y" }] }\n',
+            "require.any_of[2]: incoming・outgoing・field・code のどれか 1 つだけ",
+            id="any-of-bad-option",
+        ),
+        pytest.param(
+            '[[rules]]\nid = "a"\nrequire = { any_of = [{ field = "x" }, { code = "satisfies" }] }\n',
+            'rules[1]（id = "a"）.require.code: コードの条件を使うには',
+            id="any-of-code-without-code-section",
+        ),
+        # -- [[matrices]] -------------------------------------------------------------
+        pytest.param('matrices = "m"\n', "matrices は [[matrices]] の形", id="matrices-not-list"),
+        pytest.param('matrices = ["m"]\n', "matrices[1]: 観点マトリクスは表", id="matrix-not-table"),
+        pytest.param(
+            MATRIX.replace('id = "m"\n', ""),
+            "matrices[1]: id（観点マトリクスの名前）",
+            id="matrix-without-id",
+        ),
+        pytest.param(
+            MATRIX.replace('cells = { type = "swvp" }\n', ""),
+            'matrices[1]（id = "m"）: cells（セルにする need の選び方）がありません',
+            id="matrix-without-cells",
+        ),
+        pytest.param(
+            MATRIX.replace("columns =", "column ="),
+            "「column」というキーは使えません",
+            id="matrix-unknown-key",
+        ),
+        pytest.param(
+            MATRIX + MATRIX, "観点マトリクスの id「m」が 2 回使われています", id="matrix-id-duplicated",
+        ),
+        pytest.param(
+            MATRIX.replace('rows = { select = { type = "swif" }, link = "concerns" }', 'rows = "swif"'),
+            'matrices[1]（id = "m"）.rows: 表（キーと値の組）で書いてください',
+            id="axis-not-table",
+        ),
+        pytest.param(
+            MATRIX.replace('columns = { field = "guideword" }', 'columns = { field = "g", link = "l" }'),
+            "link（need を軸にする）か field（値を軸にする）のどちらか 1 つだけ",
+            id="axis-with-link-and-field",
+        ),
+        pytest.param(
+            MATRIX.replace('columns = { field = "guideword" }', "columns = { }"),
+            "link（need を軸にする）か field（値を軸にする）のどちらか 1 つだけ",
+            id="axis-with-neither",
+        ),
+        pytest.param(
+            MATRIX.replace('{ select = { type = "swif" }, link = "concerns" }', '{ link = "concerns" }'),
+            "link と一緒に、select（軸にする need の選び方）も書いてください",
+            id="need-axis-without-select",
+        ),
+        pytest.param(
+            MATRIX.replace('link = "concerns" }', 'link = "concerns", values = ["a"] }'),
+            "values は field と一緒に使います",
+            id="need-axis-with-values",
+        ),
+        pytest.param(
+            MATRIX.replace('{ field = "guideword" }', '{ field = "g", select = { type = "t" } }'),
+            "select は link と一緒に使います",
+            id="value-axis-with-select",
+        ),
+        pytest.param(
+            MATRIX.replace('columns = { field = "guideword" }', 'columns = { field = "g", values = [] }'),
+            "columns.values: 空でない値を 1 つ以上",
+            id="value-axis-with-empty-values",
+        ),
+        pytest.param(
+            MATRIX + 'filled = { code = "satisfies" }\n',
+            'matrices[1]（id = "m"）.filled.code: コードの条件を使うには',
+            id="matrix-code-without-code-section",
         ),
     ],
 )

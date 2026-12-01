@@ -9,8 +9,12 @@
 
 1. select に合う need を選びます（例：型が swreq で、ステータスが approved のもの）
 2. 選んだ need が 1 件ずつ require を満たすかを見ます（例：verifies で参照されているか、
-   コードの ``@satisfies`` から参照されているか）
+   コードの ``@satisfies`` から参照されているか）。``any_of`` で並べた条件なら、
+   どれか 1 つを満たしていればよしとします
 3. 満たしていない need を、理由を添えて違反として返します
+
+選び方（``is_selected``）と条件の判定（``condition_failure``）は、観点マトリクス
+（matrices.py）でも同じものを使います。書き方が同じなら、意味も同じになるようにするためです。
 
 ビルド（needs_warnings）との違い
 --------------------------------
@@ -28,7 +32,9 @@ from typing import Any
 from sphinx_needs_mcp import query
 from sphinx_needs_mcp.code import CodeIndex, scan_code
 from sphinx_needs_mcp.config import (
+    AnyOf,
     CodeRequirement,
+    Condition,
     ConfigError,
     FieldRequirement,
     LinkRequirement,
@@ -36,6 +42,7 @@ from sphinx_needs_mcp.config import (
     Requirement,
     Rule,
     Selector,
+    code_requirements,
 )
 from sphinx_needs_mcp.schema import require_name
 from sphinx_needs_mcp.store import NeedsStore
@@ -86,7 +93,7 @@ def check_rules(
         rules = [rule for rule in rules if rule.id == name]
 
     # コードを読むのは、コードの条件を使う規則を調べるときだけにします（読む手間を省くため）。
-    if code is None and any(isinstance(rule.require, CodeRequirement) for rule in rules):
+    if code is None and any(code_requirements(rule.require) for rule in rules):
         if config.code is None:
             raise ConfigError("コードの条件を使う規則がありますが、設定ファイルに [code] がありません。")
         code = scan_code(config.code)
@@ -111,16 +118,18 @@ def _evaluate(store: NeedsStore, rule: Rule, limit: int, code: CodeIndex | None)
     """規則 1 つを調べます。"""
     # 名前の誤りを先に見つけます。誤ったままだと「対象 0 件で合格」のように、
     # 間違いに気づけない結果になってしまうからです。
-    _check_names(store, rule)
+    prefix: str = f"規則「{rule.id}」の"
+    check_selector_names(store, rule.select, prefix)
+    check_condition_names(store, rule.require, prefix)
 
     selected: list[dict[str, Any]] = [
         store.needs[need_id]
         for need_id in sorted(store.needs)
-        if _is_selected(store.needs[need_id], rule.select)
+        if is_selected(store.needs[need_id], rule.select)
     ]
     violations: list[dict[str, Any]] = []
     for need in selected:
-        reason: str | None = _violation(store, need, rule.require, code)
+        reason: str | None = condition_failure(store, need, rule.require, code)
         if reason is not None:
             violations.append({**query.summarize(need), "reason": reason})
 
@@ -140,34 +149,58 @@ def _evaluate(store: NeedsStore, rule: Rule, limit: int, code: CodeIndex | None)
     return result
 
 
-def _check_names(store: NeedsStore, rule: Rule) -> None:
-    """規則に書いた型・ステータス・リンク・フィールドの名前が、プロジェクトにあるかを確かめます。"""
-    prefix: str = f"規則「{rule.id}」の"
-    schema = store.schema
+def check_selector_names(store: NeedsStore, select: Selector, prefix: str) -> None:
+    """選び方に書いた型・ステータス・フィールドの名前が、プロジェクトにあるかを確かめます。
 
-    for type_name in rule.select.types:
+    名前の誤りを先に見つけるのは、誤ったままだと「対象 0 件で合格」のように、
+    間違いに気づけない結果になってしまうからです。
+
+    Args:
+        store: 読み込んだ needs.json です。
+        select: 確かめる選び方です。
+        prefix: エラーメッセージの頭に付ける言葉です（例：「規則「a」の」）。
+
+    Raises:
+        UnknownNameError: プロジェクトにない名前があったとき。近い名前を添えます。
+    """
+    schema = store.schema
+    for type_name in select.types:
         require_name(f"{prefix} need の型", type_name, schema.types)
 
     # ステータスは、取り得る値の一覧（ubproject.toml の enum）が分かるときだけ確かめます。
     status_field = schema.fields.get("status")
     if status_field is not None and status_field.enum is not None:
-        for status in (*rule.select.statuses, *rule.select.exclude_statuses):
+        for status in (*select.statuses, *select.exclude_statuses):
             require_name(f"{prefix}ステータス", status, status_field.enum)
 
-    for field_name in rule.select.where:
+    for field_name in select.where:
         require_name(f"{prefix}フィールド", field_name, [*schema.fields, "tags"])
 
-    requirement: Requirement = rule.require
-    if isinstance(requirement, LinkRequirement):
-        require_name(f"{prefix}リンク", requirement.link, schema.links)
-        for type_name in requirement.linked_types:
-            require_name(f"{prefix} need の型", type_name, schema.types)
-    elif isinstance(requirement, FieldRequirement):
-        require_name(f"{prefix}フィールド", requirement.field, [*schema.fields, "tags"])
-    # コードの条件のタグの名前は、設定ファイルを読むときに [code] の tags と照らし合わせ済みです。
+
+def check_condition_names(store: NeedsStore, condition: Condition, prefix: str) -> None:
+    """条件に書いたリンク・型・フィールドの名前が、プロジェクトにあるかを確かめます。
+
+    Args:
+        store: 読み込んだ needs.json です。
+        condition: 確かめる条件です（any_of なら、並べた条件をすべて確かめます）。
+        prefix: エラーメッセージの頭に付ける言葉です。
+
+    Raises:
+        UnknownNameError: プロジェクトにない名前があったとき。近い名前を添えます。
+    """
+    schema = store.schema
+    options: tuple[Requirement, ...] = condition.options if isinstance(condition, AnyOf) else (condition,)
+    for requirement in options:
+        if isinstance(requirement, LinkRequirement):
+            require_name(f"{prefix}リンク", requirement.link, schema.links)
+            for type_name in requirement.linked_types:
+                require_name(f"{prefix} need の型", type_name, schema.types)
+        elif isinstance(requirement, FieldRequirement):
+            require_name(f"{prefix}フィールド", requirement.field, [*schema.fields, "tags"])
+        # コードの条件のタグの名前は、設定ファイルを読むときに [code] の tags と照らし合わせ済みです。
 
 
-def _is_selected(need: dict[str, Any], select: Selector) -> bool:
+def is_selected(need: dict[str, Any], select: Selector) -> bool:
     """need が select の条件に合うかを判定します（条件はすべて「かつ」）。"""
     if select.types and need.get("type") not in select.types:
         return False
@@ -184,17 +217,46 @@ def _is_selected(need: dict[str, Any], select: Selector) -> bool:
     return True
 
 
-def _violation(
+def condition_failure(
+    store: NeedsStore,
+    need: dict[str, Any],
+    condition: Condition,
+    code: CodeIndex | None,
+) -> str | None:
+    """need が条件を満たしていなければ、その理由を返します。満たしていれば ``None`` です。
+
+    Args:
+        store: 読み込んだ needs.json です。
+        need: 調べる need です。
+        condition: 条件です。any_of なら、並べた条件のどれか 1 つを満たしていればよしとします。
+        code: コードのタグの索引です（コードの条件があるときだけ使います）。
+
+    Returns:
+        満たしていない理由です。any_of で、どれも満たしていなければ、
+        「どれも満たしていません: 理由。理由」のように、すべての理由を並べます。
+    """
+    if not isinstance(condition, AnyOf):
+        return _requirement_failure(store, need, condition, code)
+    reasons: list[str] = []
+    for option in condition.options:
+        reason: str | None = _requirement_failure(store, need, option, code)
+        if reason is None:
+            return None  # どれか 1 つを満たしていれば十分です
+        reasons.append(reason)
+    return "どれも満たしていません: " + "。".join(reasons)
+
+
+def _requirement_failure(
     store: NeedsStore,
     need: dict[str, Any],
     requirement: Requirement,
     code: CodeIndex | None,
 ) -> str | None:
-    """need が条件を満たしていなければ、その理由を返します。満たしていれば ``None`` です。"""
+    """1 つの条件を満たしていなければ、その理由を返します。満たしていれば ``None`` です。"""
     if isinstance(requirement, FieldRequirement):
         return _field_violation(need, requirement)
     if isinstance(requirement, CodeRequirement):
-        if code is None:  # check_rules が先に読んでいるので、ふつうはここには来ません
+        if code is None:  # 呼ぶ側が先に読んでいるので、ふつうはここには来ません
             raise ConfigError("コードの条件を調べるには、コードのタグの索引が必要です。")
         return _code_violation(need, requirement, code)
     return _link_violation(store, need, requirement)

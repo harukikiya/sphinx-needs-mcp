@@ -22,15 +22,16 @@ Claude はマージしません。`main` へ直接 push もしません（空の
 src/sphinx_needs_mcp/
 ├── schema.py   プロジェクトの型・リンク・フィールドを読み取る（needs.json と ubproject.toml）
 ├── store.py    needs.json を読み込み、NeedsStore にまとめる（鮮度の確認もここ）
-├── config.py   設定ファイル（sphinx-needs-mcp.toml）の規則・[watch]・[code] を読み、書き方を確かめる
+├── config.py   設定ファイル（sphinx-needs-mcp.toml）の規則・[watch]・[code]・[[matrices]] を読み、書き方を確かめる
 ├── code.py     コードのタグ（@satisfies など）を読み、索引にまとめる（needs.json に依存しない）
 ├── query.py    取得・検索・トレース・影響範囲・集計・コードからの逆引きの中身（MCP に依存しない）
 ├── rules.py    規則を need に当てはめ、違反と理由を返す（MCP に依存しない）
+├── matrices.py 観点マトリクスの穴・埋まっていないセル・置き場所のないセルを見つける（MCP に依存しない）
 └── server.py   上の関数を MCP のツールとして公開する薄い殻と、コマンドの入口
 tests/
 ├── fixtures/sample_project/docs/   テスト用の小さな sphinx-needs プロジェクトの原稿
 ├── fixtures/sample_project/src/, unittest/   テスト用の小さな C のコード（タグを読むテストに使う）
-├── fixtures/sample_project/sphinx-needs-mcp.toml   テスト用の設定ファイル（規則・[watch]・[code]）
+├── fixtures/sample_project/sphinx-needs-mcp.toml   テスト用の設定ファイル（規則・[watch]・[code]・観点マトリクス）
 └── fixtures/needs-sphinx-needs-*.json   上の原稿をビルドして作った needs.json（版ごと）
 scripts/make_fixtures.py       fixture を作り直すスクリプト
 ```

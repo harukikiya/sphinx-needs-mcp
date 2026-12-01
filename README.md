@@ -18,6 +18,7 @@ AI エージェント（Claude Code など）から取得・検索・トレー�
 | `impact` | 変更した need の ID をまとめて受け取り、影響を受ける下流の need と、関係するコードのファイルを重複なく返します（[変更の影響範囲](#変更の影響範囲impact)） |
 | `status_report` | 型ごと・ステータスごとの件数と、リンクの張られ具合を返します。設定ファイルの `[watch]` に書いたもの（TBD の一覧など）も足します |
 | `check_rules` | 設定ファイルに書いた網羅の規則を調べ、守れていない need と理由を返します（[網羅の規則](#網羅の規則check_rules)） |
+| `check_matrices` | 設定ファイルに書いた観点マトリクス（行 × 列の表）を調べ、セルの need がない組み合わせや、埋まっていないセルを返します（[観点マトリクス](#観点マトリクスcheck_matrices)） |
 | `needs_in_code` | コードのタグ（`@satisfies SWR_001` など）と need の対応を返します（[コードからの逆引き](#コードからの逆引きneeds_in_code)） |
 
 need の型やリンクの名前はコードに決め打ちしていません。`needs.json` に入っているスキーマ
@@ -221,6 +222,24 @@ select = { type = "swreq", status = "approved" }
 require = { code = "satisfies" }
 ```
 
+条件を並べて「どれか 1 つを満たせばよい」とするときは、`any_of` を使います。
+「検証ケースがあるか、検証しない理由が書いてあればよい」のような決まりに使えます。
+どれも満たしていなければ、すべての理由を並べて返します。
+
+```toml
+[[rules]]
+id = "swreq-is-verified-or-explained"
+description = "ソフトウェア要件は、検証ケースから参照されているか、検証しない理由が書いてあること"
+select = { type = "swreq", exclude_status = "obsolete" }
+require = { any_of = [
+    { incoming = "verifies", linked_type = "swverif" },
+    { field = "rationale" },
+]}
+```
+
+表を並べただけの書き方（`require = [{ ... }, { ... }]`）は使えません。
+「全部」と「どれか 1 つ」のどちらの意味か、読む人によって分かれてしまうためです。
+
 ### 結果の例
 
 ```json
@@ -255,6 +274,111 @@ require = { code = "satisfies" }
 
 rp2040-temp-monitor の `status_report` にあった集計（検証ケースのない SWR、TBD の一覧、検証環境ごとの件数）を
 この形で書き直した例が、`tests/fixtures/sample_project/sphinx-needs-mcp.toml` にあります。
+
+## 観点マトリクス（check_matrices）
+
+観点マトリクスは、「行 × 列」のすべての組み合わせについて、検証を考えたかを確かめるための表です。
+SWE.5（ソフトウェア結合テスト）の検証設計では、たとえば「インタフェース × ガイドワード
+（なし・過大・過小・遅すぎ……）」や「状態 × イベント」の表を作ります。
+
+表の 1 マス（セル）を need にしておくと、「このマスは検証ケースで確かめる」
+「このマスは起こり得ないので確かめない（理由つき）」を、ほかの need と同じようにトレースできます。
+`check_matrices` は表全体を組み立てて、次の 3 つを返します。3 つとも 0 件なら、`complete` が `true` になります。
+
+| 返すもの | 意味 |
+| --- | --- |
+| `holes`（穴） | セルの need が 1 つもない組み合わせです。考え忘れの可能性があります |
+| `unfilled`（埋まっていないセル） | セルの need はあるのに、`filled` の条件を満たしていないものです |
+| `misplaced`（置き場所のないセル） | セルとして選んだのに、どの組み合わせにも当てはまらない need です（行へのリンクがない、列の値の書き間違いなど） |
+
+### [[matrices]] の書き方
+
+```toml
+[[matrices]]
+id = "interface-x-guideword"
+description = "インタフェース × ガイドワード（SWE.5 の観点）"
+rows = { select = { type = "swif", exclude_status = "obsolete" }, link = "concerns" }
+columns = { field = "guideword" }
+cells = { type = "swvp" }
+filled = { any_of = [
+    { incoming = "verifies", linked_type = "swtest" },
+    { field = "rationale" },
+]}
+```
+
+この例では、セル（`swvp`）を次のように書きます。行のインタフェースを `concerns` のリンクで、
+列のガイドワードを `guideword` のフィールドで指します。検証ケース（`swtest`）から `verifies` で
+参照されるか、確かめない理由（`rationale`）を書けば、そのマスは埋まります。
+
+````markdown
+```{swvp} 温度値の受け渡しが遅すぎる
+:id: SWVP_001
+:concerns: SWIF_001
+:guideword: late
+
+周期より遅れて値を受け取ったとき、古い値を送ってしまわないか。
+```
+````
+
+| キー | 意味 |
+| --- | --- |
+| `rows`・`columns` | 行と列です（下の「軸の書き方」のどちらかで書きます） |
+| `cells` | セルにする need の選び方です（規則の `select` と同じ書き方です） |
+| `filled` | セルが埋まっているとみなす条件です（規則の `require` と同じ書き方で、`any_of` も使えます）。省略すると、セルがあるだけで埋まっているとみなします |
+
+軸（行や列）は、need の集まりか、フィールドの値のどちらかで作ります。
+
+| 書き方 | 軸の中身 | セルからの指し方 |
+| --- | --- | --- |
+| `{ select = { ... }, link = "concerns" }` | 選んだ need（ID の順） | セルの `concerns` のリンクで指す |
+| `{ field = "guideword" }` | ubproject.toml でそのフィールドに決めた取り得る値（enum）。enum の順 | セルの `guideword` に値を書く |
+| `{ field = "environment", values = ["host", "target"] }` | 書いた値（書いた順） | セルの `environment` に値を書く |
+
+- 1 つのセルが、いくつもの行や列を指してもかまいません（指したマスのすべてに置きます）
+- 検証ケース自身をセルにすることもできます。サンプルプロジェクトの設定ファイルにある「要件 × 検証環境」の表では、
+  検証ケース（`swverif`）が `verifies` で要件を、`environment` で環境を指しています。
+  `filled` は書いていないので、検証ケースがあれば、そのマスは埋まっているとみなします
+- セルが指した先が 1 つも軸に入っていなければ、`misplaced` として知らせます。
+  この表のセルではない need まで `cells` で選ぶと、そのたびに知らせることになるので、
+  `cells` の `where` などで、この表のセルだけを選んでください
+
+### 結果の例
+
+サンプルプロジェクトの「要件 × 検証環境」を、`grid = true` で調べた結果です。
+
+```json
+{
+  "id": "swreq-x-environment",
+  "description": "ソフトウェア要件は、ホストと実機の両方で検証すること",
+  "rows": ["SWR_001", "SWR_002", "SWR_003"],
+  "columns": ["host", "target"],
+  "combinations": 6,
+  "filled": 3,
+  "complete": false,
+  "hole_count": 3,
+  "holes": {"SWR_002": ["host", "target"], "SWR_003": ["target"]},
+  "unfilled_count": 0,
+  "unfilled": [],
+  "misplaced_count": 0,
+  "misplaced": [],
+  "grid": {
+    "SWR_001": {"host": ["SWV_002"], "target": ["SWV_001"]},
+    "SWR_002": {"host": [], "target": []},
+    "SWR_003": {"host": ["SWV_002"], "target": []}
+  }
+}
+```
+
+- `holes` は「行 → その行で穴になっている列」の形です
+- `unfilled` と `misplaced` には、セルの要約と理由（`reason`）が入ります。`unfilled` には、セルを置いた行と列も入ります
+- `grid` は、マス目ごとのセルの一覧です。表にして人に見せるときに使います（`grid = true` のときだけ返します）
+
+### ビルドとの関係
+
+`unfilled` の判定は need 1 件ずつでできるので、ビルドの `needs_warnings` でも書けます。
+一方、`holes`（セルの need がない組み合わせ）は表全体を見ないと分からないので、`needs_warnings` では見つけられません。
+穴もビルドで止めたいときは、プロジェクトの側で、ビルドのあとに `sphinx_needs_mcp.matrices.check_matrices` を
+呼ぶ仕組みを用意してください（このモジュールは MCP に依存していないので、スクリプトから直接呼べます）。
 
 ## コードからの逆引き（needs_in_code）
 
