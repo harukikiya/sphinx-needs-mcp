@@ -28,11 +28,12 @@ TOOL_NAMES = {
     "impact",
     "status_report",
     "check_rules",
+    "check_matrices",
     "needs_in_code",
 }
 
 
-async def test_eight_read_only_tools_are_listed(needs_json: Path) -> None:
+async def test_nine_read_only_tools_are_listed(needs_json: Path) -> None:
     async with Client(build_server(needs_json)) as client:
         result = await client.list_tools()
     assert {tool.name for tool in result.tools} == TOOL_NAMES
@@ -183,6 +184,36 @@ async def test_describe_project_lists_rules(needs_json: Path) -> None:
     assert result.structured_content["code"] == {
         "paths": ["src", "unittest"], "tags": ["satisfies", "verifies"],
     }
+    # 観点マトリクスの一覧も見せます（check_matrices を使えると気づけるように）。
+    assert [item["id"] for item in result.structured_content["matrices"]] == ["swreq-x-environment"]
+
+
+# -----------------------------------------------------------------------------
+# 観点マトリクス
+# -----------------------------------------------------------------------------
+
+async def test_check_matrices_returns_holes(needs_json: Path) -> None:
+    async with Client(server_with_config(needs_json)) as client:
+        result = await client.call_tool("check_matrices", {"grid": True})
+    assert not result.is_error
+    assert result.structured_content is not None
+    matrix = result.structured_content["matrices"][0]
+    assert matrix["holes"] == {"SWR_002": ["host", "target"], "SWR_003": ["target"]}
+    assert matrix["grid"]["SWR_001"]["target"] == ["SWV_001"]
+
+
+async def test_check_matrices_unknown_id_reaches_the_model_as_a_message(needs_json: Path) -> None:
+    async with Client(server_with_config(needs_json)) as client:
+        result = await client.call_tool("check_matrices", {"matrix_id": "swreq-x-env"})
+    assert result.is_error
+    assert "近い候補: swreq-x-environment" in result.content[0].text
+
+
+async def test_check_matrices_without_config_explains_what_to_do(needs_json: Path) -> None:
+    async with Client(server_with_config(needs_json, config_path=None)) as client:
+        result = await client.call_tool("check_matrices", {})
+    assert result.is_error
+    assert "観点マトリクスを書いた設定ファイルがありません" in result.content[0].text
 
 
 # -----------------------------------------------------------------------------

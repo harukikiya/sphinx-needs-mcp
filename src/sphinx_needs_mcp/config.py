@@ -1,6 +1,6 @@
 """設定ファイル（sphinx-needs-mcp.toml）を読み込むモジュールです。
 
-設定ファイルには、3 種類のことを書きます。どれも書かなくてかまいません。
+設定ファイルには、4 種類のことを書きます。どれも書かなくてかまいません。
 
 1. **網羅の規則（[[rules]]）**
    「承認済みのソフトウェア要件は、検証ケースから参照されていること」のような決まりです。
@@ -12,6 +12,9 @@
    コードのコメントに書いた ``@satisfies SWR_001`` のような印（トレースタグ）を読むための設定です。
    どのフォルダのどのファイルを読むか、どの名前のタグを読むかを書きます。
    get_need・impact・needs_in_code ツールと、規則の ``code`` の条件で使います。
+4. **観点マトリクス（[[matrices]]）**
+   「行 × 列」のすべての組み合わせを考えたかを確かめる表です（例：インタフェース × ガイドワード）。
+   check_matrices ツールが、セルの need がない組み合わせ（穴）や、埋まっていないセルを返します。
 
 書き方の例::
 
@@ -30,6 +33,13 @@
 
     [code]
     paths = ["src"]
+
+    [[matrices]]
+    id = "interface-x-guideword"
+    rows = { select = { type = "swif" }, link = "concerns" }
+    columns = { field = "guideword" }
+    cells = { type = "swvp" }
+    filled = { any_of = [{ incoming = "verifies" }, { field = "rationale" }] }
 
 なぜ needs_warnings（conf.py）をそのまま読まないのか
 ------------------------------------------------------
@@ -142,8 +152,28 @@ class CodeRequirement:
     min_count: int = 1
 
 
-#: 条件は、リンクの条件・フィールドの条件・コードの条件のどれか 1 つです。
+#: 1 つの条件は、リンクの条件・フィールドの条件・コードの条件のどれかです。
 Requirement = LinkRequirement | FieldRequirement | CodeRequirement
+
+
+@dataclasses.dataclass(frozen=True)
+class AnyOf:
+    """「並べた条件のうち、どれか 1 つを満たせばよい」という条件です。
+
+    設定ファイルには ``{ any_of = [{ incoming = "verifies" }, { field = "rationale" }] }``
+    のように書きます。たとえば観点マトリクスのセルは「検証ケースから参照されている」か
+    「確かめない理由が書いてある」のどちらかで埋まっている、と言いたいときに使います。
+
+    Attributes:
+        options: 並べた条件です（書いた順）。
+    """
+
+    options: tuple[Requirement, ...]
+
+
+#: 規則の require や、観点マトリクスの filled に書ける条件です。
+#: 1 つの条件か、「どれか 1 つを満たせばよい」条件の並び（AnyOf）です。
+Condition = Requirement | AnyOf
 
 
 @dataclasses.dataclass(frozen=True)
@@ -160,7 +190,7 @@ class Rule:
     id: str
     description: str
     select: Selector
-    require: Requirement
+    require: Condition
 
 
 @dataclasses.dataclass(frozen=True)
@@ -198,6 +228,68 @@ class CodeConfig:
 
 
 @dataclasses.dataclass(frozen=True)
+class NeedAxis:
+    """観点マトリクスの軸（行や列）を、need の集まりで作る指定です。
+
+    例：行を「インタフェースの need」にして、セルから ``concerns`` というリンクで指す
+    ``{ select = { type = "swif" }, link = "concerns" }``
+
+    Attributes:
+        select: 軸にする need の選び方です（規則の select と同じ書き方です）。
+        link: セルから、軸の need を指すリンクの名前です。
+    """
+
+    select: Selector
+    link: str
+
+
+@dataclasses.dataclass(frozen=True)
+class ValueAxis:
+    """観点マトリクスの軸を、フィールドの値で作る指定です。
+
+    例：列を「ガイドワード」にして、セルの ``guideword`` フィールドに値を書く
+    ``{ field = "guideword" }``
+
+    Attributes:
+        field: セルのどのフィールドに、軸の値を書くかです。
+        values: 軸の値の一覧です。空なら、ubproject.toml でそのフィールドに決めた
+            取り得る値（enum）を使います。
+    """
+
+    field: str
+    values: tuple[str, ...] = ()
+
+
+#: 観点マトリクスの軸は、need の集まりか、フィールドの値のどちらかです。
+Axis = NeedAxis | ValueAxis
+
+
+@dataclasses.dataclass(frozen=True)
+class Matrix:
+    """観点マトリクス 1 つ分です。
+
+    「行 × 列」のすべての組み合わせに、セル（need）が 1 つ以上あり、
+    セルが filled の条件を満たしていることを確かめるための設定です。
+
+    Attributes:
+        id: マトリクスの名前です。結果に出るほか、check_matrices で 1 つだけ調べるときに使います。
+        description: マトリクスの説明です。
+        rows: 行の軸です。
+        columns: 列の軸です。
+        cells: セルにする need の選び方です。
+        filled: セルが「埋まっている」とみなす条件です。``None`` なら、セルがあるだけで
+            埋まっているとみなします（検証ケース自身をセルにするときなど）。
+    """
+
+    id: str
+    description: str
+    rows: Axis
+    columns: Axis
+    cells: Selector
+    filled: Condition | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class McpConfig:
     """設定ファイル全体です。
 
@@ -207,6 +299,7 @@ class McpConfig:
         watch_fields: 値が入っていたら一覧に出すフィールドです。
         breakdowns: 件数の内訳を出す指定の一覧です。
         code: コードのタグを読むための設定です。[code] を書いていなければ ``None`` です。
+        matrices: 観点マトリクスの一覧です（ファイルに書いた順）。
     """
 
     path: Path
@@ -214,6 +307,7 @@ class McpConfig:
     watch_fields: tuple[str, ...] = ()
     breakdowns: tuple[Breakdown, ...] = ()
     code: CodeConfig | None = None
+    matrices: tuple[Matrix, ...] = ()
 
 
 class ConfigError(ValueError):
@@ -249,7 +343,7 @@ def load_config(path: Path) -> McpConfig:
     except tomllib.TOMLDecodeError as exc:
         raise ConfigError(f"{path} を TOML として読めませんでした: {exc}") from exc
 
-    _check_keys(data, {"rules", "watch", "code"}, "設定ファイル")
+    _check_keys(data, {"rules", "watch", "code", "matrices"}, "設定ファイル")
 
     raw_rules: Any = data.get("rules", [])
     if not isinstance(raw_rules, list):
@@ -257,17 +351,33 @@ def load_config(path: Path) -> McpConfig:
     rules: tuple[Rule, ...] = tuple(
         _parse_rule(raw, index) for index, raw in enumerate(raw_rules, start=1)
     )
-    _check_unique_ids(rules)
+    _check_unique_ids("規則", [rule.id for rule in rules])
 
     watch_fields, breakdowns = _parse_watch(data.get("watch", {}))
 
     # paths は「設定ファイルのあるフォルダ」から数えます。設定ファイルはふつうリポジトリの
     # ルートに置くので、paths = ["src"] と書けば、リポジトリの src フォルダを指せます。
-    code: CodeConfig | None = _parse_code(data["code"], path.parent) if "code" in data else None
-    _check_code_rules(rules, code)
+    code: CodeConfig | None = None
+    if "code" in data:
+        code = _parse_code(data["code"], path.parent)
+
+    raw_matrices: Any = data.get("matrices", [])
+    if not isinstance(raw_matrices, list):
+        raise ConfigError("matrices は [[matrices]] の形（表の並び）で書いてください。")
+    matrices: tuple[Matrix, ...] = tuple(
+        _parse_matrix(raw, index) for index, raw in enumerate(raw_matrices, start=1)
+    )
+    _check_unique_ids("観点マトリクス", [matrix.id for matrix in matrices])
+
+    _check_code_conditions(rules, matrices, code)
 
     return McpConfig(
-        path=path, rules=rules, watch_fields=watch_fields, breakdowns=breakdowns, code=code,
+        path=path,
+        rules=rules,
+        watch_fields=watch_fields,
+        breakdowns=breakdowns,
+        code=code,
+        matrices=matrices,
     )
 
 
@@ -294,7 +404,7 @@ def _parse_rule(raw: Any, index: int) -> Rule:
         id=rule_id,
         description=str(raw.get("description", "")),
         select=_parse_select(raw.get("select", {}), f"{where}.select"),
-        require=_parse_require(raw["require"], f"{where}.require"),
+        require=_parse_condition(raw["require"], f"{where}.require"),
     )
 
 
@@ -316,6 +426,35 @@ def _parse_select(raw: Any, where: str) -> Selector:
             str(name): _strings(value, f"{where}.where.{name}") for name, value in raw_where.items()
         },
     )
+
+
+def _parse_condition(raw: Any, where: str) -> Condition:
+    """条件（規則の require や、観点マトリクスの filled）を読みます。
+
+    条件は、1 つの条件の表か、``{ any_of = [表, 表, ...] }``（どれか 1 つを満たせばよい）です。
+
+    表を並べただけの書き方（``require = [表, 表]``）は受け付けません。
+    「全部」なのか「どれか 1 つ」なのか、読む人によって受け取り方が分かれてしまうからです。
+    """
+    if isinstance(raw, list):
+        raise ConfigError(
+            f"{where}: 条件を並べて「どれか 1 つを満たせばよい」とするときは、"
+            "{ any_of = [{ ... }, { ... }] } の形で書いてください。"
+        )
+    if not (isinstance(raw, dict) and "any_of" in raw):
+        return _parse_require(raw, where)
+
+    _check_keys(raw, {"any_of"}, where)  # any_of と一緒に、ほかのキーは書けません
+    options: Any = raw["any_of"]
+    if not isinstance(options, list) or not options:
+        raise ConfigError(f"{where}.any_of: 条件の表を 1 つ以上、[ ] の中に並べてください。")
+    parsed: list[Requirement] = []
+    for index, option in enumerate(options, start=1):
+        if isinstance(option, dict) and "any_of" in option:
+            # any_of の中に any_of を書いても意味は同じなので、分かりやすさのために受け付けません。
+            raise ConfigError(f"{where}.any_of[{index}]: any_of の中に any_of は書けません。")
+        parsed.append(_parse_require(option, f"{where}.any_of[{index}]"))
+    return AnyOf(options=tuple(parsed))
 
 
 def _parse_require(raw: Any, where: str) -> Requirement:
@@ -360,7 +499,7 @@ def _parse_require(raw: Any, where: str) -> Requirement:
         raise ConfigError(f"{where}.min: 1 以上の整数で書いてください。")
 
     if kind == "code":
-        # タグの名前が [code] の tags にあるかは、[code] を読んだあと（_check_code_rules）で確かめます。
+        # タグの名前が [code] の tags にあるかは、[code] を読んだあと（_check_code_conditions）で確かめます。
         return CodeRequirement(tag=_tag_name(raw["code"], f"{where}.code"), min_count=min_count)
 
     direction: Literal["incoming", "outgoing"] = "incoming" if kind == "incoming" else "outgoing"
@@ -396,6 +535,83 @@ def _parse_watch(raw: Any) -> tuple[tuple[str, ...], tuple[Breakdown, ...]]:
             field=_name(item["field"], f"{where}.field"),
         ))
     return fields, tuple(breakdowns)
+
+
+def _parse_matrix(raw: Any, index: int) -> Matrix:
+    """[[matrices]] の 1 つ分を読みます。
+
+    書き方の例（インタフェース × ガイドワード）::
+
+        [[matrices]]
+        id = "interface-x-guideword"
+        description = "インタフェース × ガイドワード（SWE.5 の観点）"
+        rows = { select = { type = "swif" }, link = "concerns" }
+        columns = { field = "guideword" }
+        cells = { type = "swvp" }
+        filled = { any_of = [{ incoming = "verifies" }, { field = "rationale" }] }
+    """
+    where: str = f"matrices[{index}]"
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: 観点マトリクスは表（キーと値の組）で書いてください。")
+    _check_keys(raw, {"id", "description", "rows", "columns", "cells", "filled"}, where)
+
+    matrix_id: Any = raw.get("id")
+    if not isinstance(matrix_id, str) or not matrix_id.strip():
+        raise ConfigError(f"{where}: id（観点マトリクスの名前）を文字列で書いてください。")
+    where = f'{where}（id = "{matrix_id}"）'
+
+    for key, meaning in (("rows", "行"), ("columns", "列"), ("cells", "セルにする need の選び方")):
+        if key not in raw:
+            raise ConfigError(f"{where}: {key}（{meaning}）がありません。")
+
+    return Matrix(
+        id=matrix_id,
+        description=str(raw.get("description", "")),
+        rows=_parse_axis(raw["rows"], f"{where}.rows"),
+        columns=_parse_axis(raw["columns"], f"{where}.columns"),
+        cells=_parse_select(raw["cells"], f"{where}.cells"),
+        filled=_parse_condition(raw["filled"], f"{where}.filled") if "filled" in raw else None,
+    )
+
+
+def _parse_axis(raw: Any, where: str) -> Axis:
+    """観点マトリクスの軸（rows や columns）を読みます。
+
+    軸は、次の 2 つの書き方のどちらかです。
+
+    - ``{ select = { ... }, link = "<リンク名>" }``：選んだ need を軸にし、セルからリンクで指す
+    - ``{ field = "<フィールド名>" }``：セルのフィールドの値を軸にする
+      （値の一覧は ``values = [...]`` に書くか、省略して ubproject.toml の enum を使う）
+    """
+    if not isinstance(raw, dict):
+        raise ConfigError(f"{where}: 表（キーと値の組）で書いてください。")
+    _check_keys(raw, {"select", "link", "field", "values"}, where)
+
+    if ("link" in raw) == ("field" in raw):
+        raise ConfigError(
+            f"{where}: link（need を軸にする）か field（値を軸にする）のどちらか 1 つだけを書いてください。"
+        )
+    if "link" in raw:
+        if "values" in raw:
+            raise ConfigError(f"{where}: values は field と一緒に使います。")
+        if "select" not in raw:
+            raise ConfigError(f"{where}: link と一緒に、select（軸にする need の選び方）も書いてください。")
+        return NeedAxis(
+            select=_parse_select(raw["select"], f"{where}.select"),
+            link=_name(raw["link"], f"{where}.link"),
+        )
+
+    if "select" in raw:
+        raise ConfigError(f"{where}: select は link と一緒に使います。")
+    values: tuple[str, ...] = ()
+    if "values" in raw:
+        values = tuple(dict.fromkeys(_strings(raw["values"], f"{where}.values")))
+        if not values or any(not value.strip() for value in values):
+            raise ConfigError(
+                f"{where}.values: 空でない値を 1 つ以上書いてください"
+                "（省略すると ubproject.toml の enum を使います）。"
+            )
+    return ValueAxis(field=_name(raw["field"], f"{where}.field"), values=values)
 
 
 def _parse_code(raw: Any, root: Path) -> CodeConfig:
@@ -447,26 +663,50 @@ def _parse_code(raw: Any, root: Path) -> CodeConfig:
     )
 
 
-def _check_code_rules(rules: Iterable[Rule], code: CodeConfig | None) -> None:
-    """コードの条件（require の code）を使う規則が、[code] と食い違っていないかを確かめます。
+def code_requirements(condition: Condition | None) -> list[CodeRequirement]:
+    """条件の中にある、コードの条件をすべて取り出します（any_of の中も見ます）。
 
-    [code] がないと、どのファイルを読めばよいか分からず、規則を調べられません。
+    コードを読む必要があるか（``bool(code_requirements(...))``）を決めるのにも使います。
+    """
+    if condition is None:
+        return []
+    options: tuple[Requirement, ...] = (
+        condition.options if isinstance(condition, AnyOf) else (condition,)
+    )
+    return [option for option in options if isinstance(option, CodeRequirement)]
+
+
+def _check_code_conditions(
+    rules: Iterable[Rule],
+    matrices: Iterable[Matrix],
+    code: CodeConfig | None,
+) -> None:
+    """コードの条件（code = "satisfies" など）が、[code] と食い違っていないかを確かめます。
+
+    [code] がないと、どのファイルを読めばよいか分からず、条件を調べられません。
     また、tags にないタグの名前を書くと「どのコードからも参照されていない」という
     間違った結果になってしまうので、ここで先に知らせます。
     """
-    for index, rule in enumerate(rules, start=1):
-        if not isinstance(rule.require, CodeRequirement):
-            continue
-        where: str = f'rules[{index}]（id = "{rule.id}"）.require.code'
-        if code is None:
-            raise ConfigError(
-                f"{where}: コードの条件を使うには、読むフォルダなどを書いた [code] も必要です。"
-            )
-        if rule.require.tag not in code.tags:
-            raise ConfigError(
-                f"{where}: タグ「{rule.require.tag}」は [code] の tags にありません。"
-                f"使えるもの: {', '.join(code.tags)}。"
-            )
+    places: list[tuple[str, Condition | None]] = [
+        (f'rules[{index}]（id = "{rule.id}"）.require', rule.require)
+        for index, rule in enumerate(rules, start=1)
+    ]
+    places += [
+        (f'matrices[{index}]（id = "{matrix.id}"）.filled', matrix.filled)
+        for index, matrix in enumerate(matrices, start=1)
+    ]
+    for place, condition in places:
+        for requirement in code_requirements(condition):
+            where: str = f"{place}.code"
+            if code is None:
+                raise ConfigError(
+                    f"{where}: コードの条件を使うには、読むフォルダなどを書いた [code] も必要です。"
+                )
+            if requirement.tag not in code.tags:
+                raise ConfigError(
+                    f"{where}: タグ「{requirement.tag}」は [code] の tags にありません。"
+                    f"使えるもの: {', '.join(code.tags)}。"
+                )
 
 
 # -----------------------------------------------------------------------------
@@ -557,12 +797,17 @@ def _id_pattern(value: Any) -> str:
     return value
 
 
-def _check_unique_ids(rules: Iterable[Rule]) -> None:
-    """規則の id が重なっていないかを確かめます（1 つだけ調べるときに区別できなくなるため）。"""
+def _check_unique_ids(kind: str, ids: Iterable[str]) -> None:
+    """id が重なっていないかを確かめます（1 つだけ調べるときに区別できなくなるため）。
+
+    Args:
+        kind: 何の id か（「規則」や「観点マトリクス」）です。エラーメッセージに使います。
+        ids: 書いた順の id です。
+    """
     seen: set[str] = set()
-    for rule in rules:
-        if rule.id in seen:
+    for item_id in ids:
+        if item_id in seen:
             raise ConfigError(
-                f"規則の id「{rule.id}」が 2 回使われています。id は重ならないようにしてください。"
+                f"{kind}の id「{item_id}」が 2 回使われています。id は重ならないようにしてください。"
             )
-        seen.add(rule.id)
+        seen.add(item_id)

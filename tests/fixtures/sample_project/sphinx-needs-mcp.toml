@@ -4,6 +4,7 @@
 # （検証ケースのない SWR、TBD の一覧、検証環境ごとの件数）を、
 # 規則と [watch] で書き直したものです。test_rules.py で、同じ結果が出ることを確かめています。
 # [code] は、同じフォルダの src と unittest にあるサンプルのコードを読むための設定です。
+# [[matrices]] は、検証ケース自身をセルにした観点マトリクス（要件 × 検証環境）の例です。
 
 # -- 網羅の規則 -------------------------------------------------------------------
 
@@ -69,3 +70,16 @@ paths = ["src", "unittest"]
 tags = ["satisfies", "verifies"]
 # extensions（読む拡張子）と id_pattern（ID の形）は書いていないので、既定の値
 # （.c と .h、[A-Z][A-Z0-9_]*_[0-9]+）になります。
+
+# -- 観点マトリクス（check_matrices で使います） --------------------------------------------
+
+# 「要件 × 検証環境」の表です。検証ケース（swverif）自身がセルで、verifies のリンクで行（要件）を、
+# environment のフィールドで列（環境）を指します。filled を書いていないので、
+# セル（検証ケース）があれば、そのマスは埋まっているとみなします。
+[[matrices]]
+id = "swreq-x-environment"
+description = "ソフトウェア要件は、ホストと実機の両方で検証すること"
+rows = { select = { type = "swreq", exclude_status = "obsolete" }, link = "verifies" }
+# environment の取り得る値（ubproject.toml の enum）は 4 つあるので、使う 2 つだけを values に書きます。
+columns = { field = "environment", values = ["host", "target"] }
+cells = { type = "swverif" }

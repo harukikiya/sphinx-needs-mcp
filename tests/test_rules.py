@@ -272,6 +272,55 @@ def test_code_rule_needs_code_settings(store: NeedsStore, config: McpConfig) -> 
 
 
 # -----------------------------------------------------------------------------
+# any_of（どれか 1 つを満たせばよい）
+# -----------------------------------------------------------------------------
+
+def test_any_of_passes_when_one_option_holds(store: NeedsStore, tmp_path: Path) -> None:
+    """SWR_002 は検証ケースがありませんが、open_params（決めきれていない値）があるので、よしとします。"""
+    config = make_config(tmp_path, (
+        '[[rules]]\nid = "verified-or-open"\nselect = { type = "swreq", status = "approved" }\n'
+        'require = { any_of = [\n'
+        '    { incoming = "verifies", linked_type = "swverif" },\n'
+        '    { field = "open_params" },\n'
+        ']}\n'
+    ))
+    result = rules.check_rules(store, config)["rules"][0]
+    assert (result["checked"], result["passed"]) == (2, True)
+
+
+def test_any_of_lists_every_reason_when_none_holds(store: NeedsStore, tmp_path: Path) -> None:
+    config = make_config(tmp_path, (
+        '[[rules]]\nid = "verified-or-tbd"\nselect = { type = "swreq", status = "approved" }\n'
+        'require = { any_of = [\n'
+        '    { incoming = "verifies", linked_type = "swverif" },\n'
+        '    { field = "tbd_items" },\n'
+        ']}\n'
+    ))
+    result = rules.check_rules(store, config)["rules"][0]
+    assert violation_ids(result) == ["SWR_002"]
+    assert result["violations"][0]["reason"] == (
+        "どれも満たしていません: swverif からの verifies で参照されていません（1 件以上必要です）。"
+        "tbd_items に値が入っていません"
+    )
+
+
+def test_any_of_names_are_checked(store: NeedsStore, tmp_path: Path) -> None:
+    config = make_config(tmp_path, (
+        '[[rules]]\nid = "typo"\nrequire = { any_of = [{ field = "tbd_items" }, { incoming = "verify" }] }\n'
+    ))
+    with pytest.raises(UnknownNameError, match="規則「typo」のリンク「verify」"):
+        rules.check_rules(store, config)
+
+
+def test_any_of_with_code_reads_the_code(store: NeedsStore, tmp_path: Path) -> None:
+    """any_of の中にコードの条件があれば、コードを読んでから調べます（SWR_001 は @satisfies があります）。"""
+    report = rules.check_rules(
+        store, code_rule_config(tmp_path, '{ any_of = [{ field = "tbd_items" }, { code = "satisfies" }] }'),
+    )
+    assert violation_ids(report["rules"][0]) == ["SWR_002"]
+
+
+# -----------------------------------------------------------------------------
 # [watch]
 # -----------------------------------------------------------------------------
 

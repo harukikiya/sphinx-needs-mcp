@@ -34,7 +34,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
-from sphinx_needs_mcp import __version__, query, rules
+from sphinx_needs_mcp import __version__, matrices, query, rules
 from sphinx_needs_mcp.code import CodeIndex, scan_code
 from sphinx_needs_mcp.config import DEFAULT_CONFIG, ConfigError, McpConfig, load_config
 from sphinx_needs_mcp.schema import SchemaError, UnknownNameError
@@ -62,6 +62,8 @@ INSTRUCTIONS: str = (
     "変更した（する）need の ID をまとめて impact に渡すと、見直しが必要な下流の need が重複なく分かります。"
     "設定ファイル（sphinx-needs-mcp.toml）に網羅の規則があれば、check_rules で"
     "規則を守れていない need とその理由が分かります。"
+    "観点マトリクス（行 × 列の表）があれば、check_matrices で、セルの need がない組み合わせ（穴）と"
+    "埋まっていないセルが分かります。"
     "設定ファイルに [code] があれば、get_need の結果にコードの場所が付き、"
     "needs_in_code でコードのタグ（@satisfies など）から need を引けます。"
     "ツールはすべて読み取り専用です。原稿を直したあとは、ドキュメントをビルドし直してから"
@@ -83,7 +85,7 @@ def build_server(
     docs_dir: Path | None = None,
     config_path: Path | None = None,
 ) -> MCPServer:
-    """8 つのツールを登録した MCP サーバーを作ります。
+    """9 つのツールを登録した MCP サーバーを作ります。
 
     パスを引数で受け取るのは、テストのときに小さな fixture を読ませるためです。
 
@@ -92,8 +94,8 @@ def build_server(
         ubproject: ubproject.toml のパスです（なくてもかまいません）。
         docs_dir: 原稿のフォルダです。指定すると、原稿が needs.json より新しくないかを調べます。
         config_path: 設定ファイル（sphinx-needs-mcp.toml）のパスです。
-            ``None`` なら規則・注目するもの・コードの設定はありません
-            （check_rules と needs_in_code はエラーを返します）。
+            ``None`` なら規則・注目するもの・コードの設定・観点マトリクスはありません
+            （check_rules・check_matrices・needs_in_code はエラーを返します）。
 
     Returns:
         ツールを登録したサーバーです。
@@ -132,6 +134,7 @@ def build_server(
         型やリンクの名前はプロジェクトごとに違います。
         search_needs や trace を使う前に、まずこれで名前を確かめてください。
         設定ファイルに網羅の規則があれば、その一覧（rules）も返します。
+        観点マトリクスがあれば、その一覧（matrices）も返します。
         コードのタグを読む設定（[code]）があれば、読む場所とタグの名前（code）も返します。
         """
         def describe(store: NeedsStore) -> dict[str, Any]:
@@ -139,6 +142,8 @@ def build_server(
             config: McpConfig | None = load_optional_config()
             if config is not None and config.rules:
                 result["rules"] = rules.rule_list(config)
+            if config is not None and config.matrices:
+                result["matrices"] = matrices.matrix_list(config)
             if config is not None and config.code is not None:
                 result["code"] = {"paths": list(config.code.paths), "tags": list(config.code.tags)}
             return result
@@ -295,6 +300,48 @@ def build_server(
                     "--config で指定してください（書き方は README の「網羅の規則」にあります）。"
                 )
             return rules.check_rules(store, config, rule_id=rule_id, limit=limit)
+
+        return run(check)
+
+    @server.tool(annotations=READ_ONLY)
+    def check_matrices(
+        matrix_id: Annotated[
+            str | None,
+            Field(description="この観点マトリクスだけを調べます。省略すると、すべてを調べます"),
+        ] = None,
+        limit: Annotated[
+            int,
+            Field(
+                description="マトリクスごとに返す一覧（穴・埋まっていないセルなど）の上限（1〜500）",
+                ge=1,
+                le=matrices.MAX_MATRIX_LIMIT,
+            ),
+        ] = matrices.DEFAULT_MATRIX_LIMIT,
+        grid: Annotated[
+            bool,
+            Field(
+                description="true にすると、マス目ごとのセルの一覧（grid）も返します。"
+                "表にして見せるときに使います",
+            ),
+        ] = False,
+    ) -> dict[str, Any]:
+        """設定ファイルの観点マトリクス（行 × 列の表）を調べ、空欄を返します。
+
+        例：インタフェース × ガイドワードの表で、検証を考えていない組み合わせ。
+        返すのは、セルの need が 1 つもない組み合わせ（holes）、セルはあるが検証ケースや理由で
+        埋まっていないもの（unfilled）、どの組み合わせにも当てはまらないセル（misplaced）です。
+        合否を決めるのはビルドです。これは、どこを埋めればよいかを調べるためのものです。
+        観点マトリクスの一覧は describe_project の matrices で分かります。
+        """
+        def check(store: NeedsStore) -> dict[str, Any]:
+            config: McpConfig | None = load_optional_config()
+            if config is None:
+                raise FileNotFoundError(
+                    "観点マトリクスを書いた設定ファイルがありません。"
+                    f"リポジトリのルートに {DEFAULT_CONFIG} を置くか、--config で指定してください"
+                    "（書き方は README の「観点マトリクス」にあります）。"
+                )
+            return matrices.check_matrices(store, config, matrix_id=matrix_id, limit=limit, grid=grid)
 
         return run(check)
 

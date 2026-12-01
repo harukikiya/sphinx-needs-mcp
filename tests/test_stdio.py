@@ -37,6 +37,7 @@ async def test_server_works_over_stdio() -> None:
         result = await client.call_tool("describe_project", {})
         checked = await client.call_tool("check_rules", {})
         impacted = await client.call_tool("impact", {"need_ids": ["SYS_001"]})
+        matrix = await client.call_tool("check_matrices", {})
 
     assert "describe_project" in {tool.name for tool in tools.tools}
     assert not result.is_error
@@ -51,3 +52,6 @@ async def test_server_works_over_stdio() -> None:
     assert impacted.structured_content is not None
     assert impacted.structured_content["total"] == 4
     assert {"path": "src/temp_sensor.c", "needs": ["SWR_001"]} in impacted.structured_content["code_files"]
+    assert not matrix.is_error
+    assert matrix.structured_content is not None
+    assert matrix.structured_content["summary"]["holes"] == 3
